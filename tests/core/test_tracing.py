@@ -15,11 +15,11 @@ from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 
 from dspy_rlm_hooks import (
+    OtelConfig,
     PostExecutionOutput,
     PostIterationOutput,
     PreExecutionOutput,
     PreIterationOutput,
-    OtelConfig,
     disable_rlm_hooks,
     enable_rlm_hooks,
 )
