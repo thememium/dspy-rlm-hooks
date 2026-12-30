@@ -9,10 +9,8 @@ import types
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
-# Keep collection from auto-configuring with no mlflow installed.
-os.environ["DSPY_RLM_HOOKS_MLFLOW_AUTOCONFIGURE"] = "0"
-
-from dspy_rlm_hooks import mlflow as integration  # noqa: E402
+from dspy_rlm_hooks import mlflow_integration as integration
+from dspy_rlm_hooks import mlflow as configure_mlflow
 
 
 def _install_fake_mlflow(monkeypatch):
@@ -122,21 +120,30 @@ def test_ensure_provider_preserves_existing_provider(monkeypatch):
     assert set_calls == []
 
 
-def test_auto_configure_flag(monkeypatch):
-    monkeypatch.setenv("DSPY_RLM_HOOKS_MLFLOW_AUTOCONFIGURE", "0")
-    assert integration._auto_configure_enabled() is False
-    monkeypatch.setenv("DSPY_RLM_HOOKS_MLFLOW_AUTOCONFIGURE", "1")
-    assert integration._auto_configure_enabled() is True
+def test_public_mlflow_helper_uses_explicit_arguments(monkeypatch):
+    fake_mlflow = _install_fake_mlflow(monkeypatch)
+    monkeypatch.setattr(integration, "_ensure_tracer_provider", lambda *a: None)
+
+    exp = configure_mlflow(
+        tracking_uri="http://localhost:5000",
+        experiment="RLM-Optimization",
+    )
+
+    assert exp.experiment_id == "exp-1"
+    fake_mlflow.set_tracking_uri.assert_called_once_with("http://localhost:5000")
+    fake_mlflow.set_experiment.assert_called_once_with("RLM-Optimization")
+    fake_mlflow.dspy.autolog.assert_called_once_with(
+        log_compiles=True,
+        log_evals=True,
+        log_traces_from_compile=True,
+    )
 
 
-def test_simple_import_auto_configures(monkeypatch):
+def test_public_mlflow_helper_requires_call():
     script = """
-import os
 import sys
 import types
 from types import SimpleNamespace
-
-os.environ["DSPY_RLM_HOOKS_MLFLOW_AUTOCONFIGURE"] = "1"
 
 calls = []
 fake = types.ModuleType("mlflow")
@@ -161,14 +168,24 @@ location.MlflowExperimentLocation = MlflowExperimentLocation
 sys.modules["mlflow"] = fake
 sys.modules["mlflow.entities"] = entities
 sys.modules["mlflow.entities.trace_location"] = location
-os.environ["MLFLOW_TRACKING_URI"] = "http://mlflow:5000"
 
-import dspy_rlm_hooks.mlflow  # noqa: F401
+from dspy_rlm_hooks import mlflow
+assert calls == []
 
-assert ("uri", "http://mlflow:5000") in calls
+mlflow(
+    tracking_uri="http://localhost:5000",
+    experiment="RLM-Optimization",
+)
+
+assert ("uri", "http://localhost:5000") in calls
 assert ("experiment", "RLM-Optimization") in calls
 assert any(kind == "destination" for kind, _ in calls)
-assert any(kind == "autolog" for kind, _ in calls)
+autolog = [data for kind, data in calls if kind == "autolog"][0]
+assert autolog == {
+    "log_compiles": True,
+    "log_evals": True,
+    "log_traces_from_compile": True,
+}
 print("ok")
 """
     result = subprocess.run(
