@@ -135,6 +135,27 @@ def test_turn_feeds_shadow_and_dispatches():
     assert stats["evicted"] >= 1
 
 
+def test_dispatch_direct_call_and_guards():
+    spec = Speculator()
+
+    @spec.tool(
+        speculatable=True,
+        pure=True,
+        gate=lambda args, kwargs: kwargs.get("ok", True),
+    )
+    def llm(prompt: str, ok: bool = True) -> str:
+        return f"r:{prompt}"
+
+    assert spec.dispatch("missing", (), {}) is None
+    assert spec.dispatch("llm", (), {"prompt": "a", "ok": False}) is None
+    future = spec.dispatch("llm", (), {"prompt": "a"})
+    assert future is not None
+    assert spec.hooks()["llm"](prompt="a") == "r:a"
+    assert spec.stats()["claimed"] == 1
+    spec.end_turn()
+    spec.close()
+
+
 def test_stats_counts_claimed_and_evicted():
     spec = Speculator()
 

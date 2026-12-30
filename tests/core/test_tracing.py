@@ -277,6 +277,25 @@ def test_iteration_and_hook_metrics(otel_env, mock_repl, mock_history):
     assert "rlm.hook.duration" in metric_names
 
 
+def test_stream_turn_captures_active_otel_context_for_shadow_dispatch(otel_env):
+    from unittest.mock import MagicMock
+
+    from dspy_rlm_hooks.speculation.session import StreamTurn
+    from dspy_rlm_hooks.speculation.streaming import StreamSegmenter
+
+    shadow = MagicMock()
+    shadow.hooks = {"lookup": object()}
+    shadow._last_peek_tally = {}
+    turn = StreamTurn(StreamSegmenter(), shadow=shadow, peek=False)
+
+    with trace.get_tracer("test").start_as_current_span("auto-parent") as parent:
+        turn.feed("```repl\nx = lookup(1)\n```\n")
+
+    context = shadow.set_dispatch_context.call_args[0][0]
+    current = context.run(trace.get_current_span)
+    assert current.get_span_context().span_id == parent.get_span_context().span_id
+
+
 def test_speculation_spans_parent_link_and_metrics(otel_env):
     _, reader = otel_env
     registry = ToolRegistry()
