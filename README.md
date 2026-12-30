@@ -120,8 +120,8 @@ configured provider, tracing is a no-op and hooks run normally.
 Install the optional extra for tracing and local/OTLP export:
 
 ```bash
-uv add "dspy-rlm-hooks[tracing]"
-# or: pip install "dspy-rlm-hooks[tracing]"
+uv add "dspy-rlm-hooks[otel]"
+# or: pip install "dspy-rlm-hooks[otel]"
 ```
 
 To send traces to MLflow, install the MLflow extra instead:
@@ -272,7 +272,7 @@ Send traces to any OTLP-compatible backend (collector, Jaeger, Tempo, etc.)
 with one call:
 
 ```bash
-uv add "dspy-rlm-hooks[tracing]"
+uv add "dspy-rlm-hooks[otel]"
 ```
 
 ```python

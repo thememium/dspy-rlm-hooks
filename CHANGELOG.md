@@ -5,7 +5,7 @@
 ### 🚀 Enhancements
 
 - Native OpenTelemetry tracing and metrics replace MLflow hook wrappers.
-  OpenTelemetry is optional via the `tracing` extra; application owns the OTEL
+  OpenTelemetry is optional via the `otel` extra; application owns the OTEL
   SDK and providers. Adds the `OtelConfig` policy via `otel=OtelConfig(...)`
   (content capture enabled by default; override fields to narrow it). MLflow
   is no longer detected or imported.
