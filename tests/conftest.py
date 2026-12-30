@@ -2,11 +2,18 @@
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from dotenv import load_dotenv
+
+# Host-runner preload hooks are injected through NODE_OPTIONS. Deno's Node
+# compatibility layer honors that variable, but DSPy's sandbox launches Deno
+# without ambient env permission and the preload fails its health check.
+# Keep the inherited shell environment out of test subprocesses.
+os.environ.pop("NODE_OPTIONS", None)
 
 # Load environment variables from .env files if present
 for _dotenv in [".env", ".env.local"]:
@@ -33,18 +40,6 @@ def pytest_collection_modifyitems(config, items):
     for item in items:
         if item.nodeid.startswith("tests/integration/test_e2e.py"):
             item.add_marker(skip_e2e)
-
-
-@pytest.fixture(autouse=True)
-def disable_automatic_mlflow_tracing(monkeypatch):
-    """Keep non-tracing tests deterministic even when the MLflow extra is installed."""
-    import dspy_rlm_hooks
-
-    monkeypatch.setattr(
-        dspy_rlm_hooks,
-        "_is_mlflow_tracing_available",
-        lambda: False,
-    )
 
 
 @pytest.fixture
