@@ -6,11 +6,14 @@
 
 - Native OpenTelemetry tracing and metrics replace MLflow hook wrappers.
   OpenTelemetry is optional via the `tracing` extra; application owns the OTEL
-  SDK and providers. Adds the `TracingConfig` policy. MLflow is no longer
-  detected or imported.
+  SDK and providers. Adds the `OtelConfig` policy via `otel=OtelConfig(...)`
+  (content capture enabled by default; override fields to narrow it). MLflow
+  is no longer detected or imported.
 - Optional `from dspy_rlm_hooks import mlflow` helper and `mlflow` extra
   provide shared-provider, experiment destination, and DSPy autolog setup
   (autolog flags default to `True`).
+- Optional `from dspy_rlm_hooks import otel` helper configures an OTLP/HTTP
+  exporter and provider in one call for any OpenTelemetry backend.
 
 ### 💥 Breaking changes
 
