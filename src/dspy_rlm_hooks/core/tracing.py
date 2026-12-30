@@ -547,13 +547,14 @@ def speculation_execute_scope(
         error = exc
         raise
     finally:
+        status = "failed" if error is not None else "completed"
+        if isinstance(error, asyncio.CancelledError):
+            status = "cancelled"
+        if scope.span is not None:
+            scope.span.set_attribute("rlm.speculation.status", status)
         duration = _finish_scope(scope, token, error)
         if scope.span is not None and duration is not None:
             _instrument("speculation.active").add(-1, {"tool.name": tool_name})
-            status = "failed" if error is not None else "completed"
-            if isinstance(error, asyncio.CancelledError):
-                status = "cancelled"
-            scope.span.set_attribute("rlm.speculation.status", status)
             _instrument("speculation.execution.duration").record(
                 duration, {**attrs, "status": status}
             )
