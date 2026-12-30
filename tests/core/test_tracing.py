@@ -19,7 +19,7 @@ from dspy_rlm_hooks import (
     PostIterationOutput,
     PreExecutionOutput,
     PreIterationOutput,
-    TracingConfig,
+    OtelConfig,
     disable_rlm_hooks,
     enable_rlm_hooks,
 )
@@ -176,7 +176,13 @@ def test_default_telemetry_contains_no_content(otel_env, mock_repl, mock_history
             prompt_context=secret,
         )
 
-    enable_rlm_hooks(rlm, pre_iteration_hook=pre_iteration)
+    enable_rlm_hooks(
+        rlm,
+        pre_iteration_hook=pre_iteration,
+        otel=OtelConfig(
+            capture_code=False, capture_inputs=False, capture_outputs=False
+        ),
+    )
     rlm._execute_iteration(mock_repl, [], mock_history, 0, {"q": secret}, ["answer"])
     exported = _spans(otel_env)
     assert exported
@@ -194,7 +200,7 @@ def test_opt_in_content_capture_is_bounded(otel_env, mock_repl, mock_history):
     enable_rlm_hooks(
         rlm,
         pre_iteration_hook=pre_iteration,
-        tracing=TracingConfig(capture_code=True, capture_inputs=True),
+        otel=OtelConfig(capture_code=True, capture_inputs=True),
     )
     rlm._execute_iteration(mock_repl, [], mock_history, 0, {}, ["answer"])
     pre = _by_name(otel_env, "rlm.hook.pre_iteration")[0]
@@ -228,7 +234,7 @@ def test_external_interpreter_spans_suppressed(otel_env, mock_repl, mock_history
 
 def test_disable_flag_emits_no_spans(otel_env, mock_repl, mock_history):
     rlm = _make_rlm(mock_repl, mock_history)
-    enable_rlm_hooks(rlm, tracing=TracingConfig(enabled=False))
+    enable_rlm_hooks(rlm, otel=OtelConfig(enabled=False))
     rlm._execute_iteration(mock_repl, [], mock_history, 0, {}, ["answer"])
     assert not _spans(otel_env)
 
@@ -334,7 +340,7 @@ sys.meta_path.insert(0, BlockOTel())
 
 from dspy_rlm_hooks import (
     PreIterationOutput,
-    TracingConfig,
+    OtelConfig,
     disable_rlm_hooks,
     enable_rlm_hooks,
 )
@@ -365,7 +371,7 @@ def pre_iteration(iteration, variables, history, input_args):
 enable_rlm_hooks(
     rlm,
     pre_iteration_hook=pre_iteration,
-    tracing=TracingConfig(capture_code=True),
+    otel=OtelConfig(capture_code=True),
 )
 result = rlm._execute_iteration(repl, [], history, 0, {}, ["answer"])
 assert result is rlm._process_execution_result.return_value
