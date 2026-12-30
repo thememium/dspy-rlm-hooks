@@ -55,10 +55,9 @@ from dspy_rlm_hooks.core import (
     PreIterationOutput,
     RLMHook,
     disable_rlm_hooks,
+    enable_rlm_hooks_with_tracing,
 )
-from dspy_rlm_hooks.core import enable_rlm_hooks as _enable_rlm_hooks_without_tracing
-from dspy_rlm_hooks.core import enable_rlm_hooks_with_tracing
-from dspy_rlm_hooks.core.tracing import _is_mlflow_tracing_available
+from dspy_rlm_hooks.core.tracing import TracingConfig
 from dspy_rlm_hooks.speculation.config import SpeculationConfig, SpeculationPolicy
 from dspy_rlm_hooks.speculation.integration import (
     disable_rlm_speculation,
@@ -76,24 +75,23 @@ def enable_rlm_hooks(
     pre_execution_hook: PreExecutionHook | None = None,
     post_execution_hook: PostExecutionHook | None = None,
     post_iteration_hook: PostIterationHook | None = None,
+    tracing: TracingConfig | None = None,
 ) -> None:
-    """Enable RLM lifecycle hooks and automatically use MLflow when available.
+    """Enable RLM lifecycle hooks with native OpenTelemetry instrumentation.
 
-    The optional MLflow dependency is checked in the caller's environment when
-    this function runs.  Supported MLflow installations add a span around each
-    configured hook; without MLflow, the hooks run normally without tracing.
+    No provider is required: when the application has not configured an OTEL
+    ``TracerProvider``/``MeterProvider``, spans and metrics are no-ops. The
+    library never installs, replaces, flushes, or shuts down global providers.
     """
-    implementation = (
-        enable_rlm_hooks_with_tracing
-        if _is_mlflow_tracing_available()
-        else _enable_rlm_hooks_without_tracing
-    )
-    implementation(
+    from dspy_rlm_hooks.core.patcher import enable_rlm_hooks as _native_enable
+
+    _native_enable(
         rlm,
         pre_iteration_hook=pre_iteration_hook,
         pre_execution_hook=pre_execution_hook,
         post_execution_hook=post_execution_hook,
         post_iteration_hook=post_iteration_hook,
+        tracing=tracing,
     )
 
 
@@ -114,6 +112,7 @@ __all__ = [
     "PostExecutionOutput",
     "PostIterationOutput",
     "RLMHook",
+    "TracingConfig",
     "enable_rlm_hooks",
     "enable_rlm_hooks_with_tracing",
     "disable_rlm_hooks",
