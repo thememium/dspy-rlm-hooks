@@ -21,7 +21,7 @@ from types import MethodType
 from typing import TYPE_CHECKING, Any, cast
 
 from dspy_rlm_hooks.core.tracing import (
-    TracingConfig,
+    OtelConfig,
     ainvoke_hook,
     execute_code_scope,
     get_tracing_config,
@@ -754,7 +754,7 @@ def enable_rlm_hooks(
     pre_execution_hook: PreExecutionHook | None = None,
     post_execution_hook: PostExecutionHook | None = None,
     post_iteration_hook: PostIterationHook | None = None,
-    tracing: TracingConfig | None = None,
+    otel: OtelConfig | None = None,
 ) -> None:
     """Inject lifecycle hooks into a :class:`~dspy.RLM` instance.
 
@@ -805,7 +805,7 @@ def enable_rlm_hooks(
             pre_execution_hook=pre_execution_hook,
             post_execution_hook=post_execution_hook,
             post_iteration_hook=post_iteration_hook,
-            tracing=tracing,
+            otel=otel,
         )
         return
 
@@ -816,7 +816,7 @@ def enable_rlm_hooks(
     rlm._hook_pre_execution = pre_execution_hook
     rlm._hook_post_execution = post_execution_hook
     rlm._hook_post_iteration = post_iteration_hook
-    rlm._hook_tracing_config = tracing or TracingConfig()
+    rlm._hook_tracing_config = otel or OtelConfig()
 
     # Bind patched methods
     rlm._execute_iteration = MethodType(_execute_iteration, rlm)

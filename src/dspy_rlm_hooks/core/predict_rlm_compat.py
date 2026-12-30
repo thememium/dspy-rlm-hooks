@@ -28,7 +28,7 @@ from types import MethodType
 from typing import Any, cast
 
 from dspy_rlm_hooks.core.tracing import (
-    TracingConfig,
+    OtelConfig,
     ainvoke_hook,
     get_tracing_config,
     invoke_hook,
@@ -111,7 +111,7 @@ def enable_predict_rlm_hooks(
     pre_execution_hook: Any | None = None,
     post_execution_hook: Any | None = None,
     post_iteration_hook: Any | None = None,
-    tracing: TracingConfig | None = None,
+    otel: OtelConfig | None = None,
 ) -> None:
     """Install lifecycle hooks on a :class:`~predict_rlm.PredictRLM` instance.
 
@@ -475,7 +475,7 @@ def enable_predict_rlm_hooks(
     rlm._hook_pre_execution = pre_execution_hook
     rlm._hook_post_execution = post_execution_hook
     rlm._hook_post_iteration = post_iteration_hook
-    rlm._hook_tracing_config = tracing or TracingConfig()
+    rlm._hook_tracing_config = otel or OtelConfig()
 
 
 def disable_predict_rlm_hooks(rlm: Any) -> None:

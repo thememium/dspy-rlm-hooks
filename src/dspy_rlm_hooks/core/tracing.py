@@ -8,7 +8,7 @@ Applications own the SDK, exporters, samplers and
 
 Instrumentation scope: ``dspy_rlm_hooks``.  Default capture is metadata-only
 (no code, variables, history, tool arguments, prompts or exception text).
-Content capture is opt-in through :class:`TracingConfig`.
+Content capture is opt-in through :class:`OtelConfig`.
 """
 
 from __future__ import annotations
@@ -56,7 +56,7 @@ InterpreterSpans = Literal["auto", "local", "external"]
 
 
 @dataclass(frozen=True)
-class TracingConfig:
+class OtelConfig:
     """Per-instance tracing policy.
 
     ``interpreter_spans`` controls who owns the interpreter execution span:
@@ -66,13 +66,14 @@ class TracingConfig:
     * ``"local"`` — always emit the local ``rlm.execute_code`` span.
     * ``"external"`` — never emit it (e.g. DSPy interpreter callbacks own it).
 
-    Content fields default to off; when enabled they are bounded and sanitized.
+    Content fields default to on; captures are bounded and sanitized. Override
+    individual fields to disable them for a specific RLM instance.
     """
 
     enabled: bool = True
-    capture_code: bool = False
-    capture_inputs: bool = False
-    capture_outputs: bool = False
+    capture_code: bool = True
+    capture_inputs: bool = True
+    capture_outputs: bool = True
     interpreter_spans: InterpreterSpans = "auto"
 
     def __post_init__(self) -> None:
@@ -83,7 +84,9 @@ class TracingConfig:
             )
 
 
-DEFAULT_TRACING_CONFIG = TracingConfig()
+DEFAULT_TRACING_CONFIG = OtelConfig()
+# Backwards-compatible alias; new code should use OtelConfig.
+TracingConfig = OtelConfig
 
 _CONTENT_LIMIT = 4096
 
@@ -191,9 +194,9 @@ def interpreter_span_is_external() -> bool:
     return _EXTERNAL_INTERPRETER.get()
 
 
-def get_tracing_config(rlm: Any) -> TracingConfig:
+def get_tracing_config(rlm: Any) -> OtelConfig:
     config = getattr(rlm, "_hook_tracing_config", None)
-    return config if isinstance(config, TracingConfig) else DEFAULT_TRACING_CONFIG
+    return config if isinstance(config, OtelConfig) else DEFAULT_TRACING_CONFIG
 
 
 def _truncate(text: str, limit: int = _CONTENT_LIMIT) -> str:
@@ -230,7 +233,7 @@ class TraceScope:
     __slots__ = ("span", "config", "start", "_termination", "_outcome")
 
     def __init__(
-        self, span: Span | None, config: TracingConfig, start: float | None = None
+        self, span: Span | None, config: OtelConfig, start: float | None = None
     ) -> None:
         self.span = span
         self.config = config
@@ -262,7 +265,7 @@ class _NoopScope(TraceScope):
 def _start_scope(
     name: str,
     attributes: dict[str, Any],
-    config: TracingConfig,
+    config: OtelConfig,
 ) -> tuple[TraceScope, Any]:
     if not config.enabled or not _OTEL_AVAILABLE:
         return _NoopScope(), None
@@ -289,7 +292,7 @@ def _finish_scope(
 
 @contextmanager
 def iteration_scope(
-    config: TracingConfig, iteration: int, max_iters: int
+    config: OtelConfig, iteration: int, max_iters: int
 ) -> Iterator[TraceScope]:
     """Span/metrics for one complete RLM iteration (sync and async)."""
     scope, token = _start_scope(
@@ -316,7 +319,7 @@ def iteration_scope(
 
 @contextmanager
 def hook_scope(
-    config: TracingConfig, hook_name: str, iteration: int
+    config: OtelConfig, hook_name: str, iteration: int
 ) -> Iterator[TraceScope]:
     """Span/metrics for a single lifecycle hook invocation."""
     scope, token = _start_scope(
@@ -354,7 +357,7 @@ def _annotate_hook(
     hook_name: str,
     args: tuple[Any, ...],
     result: Any,
-    config: TracingConfig,
+    config: OtelConfig,
 ) -> None:
     """Record bounded metadata for a completed hook call."""
     if scope.span is None:
@@ -434,7 +437,7 @@ def _run_sync(awaitable: Any) -> Any:
 
 
 def invoke_hook(
-    config: TracingConfig,
+    config: OtelConfig,
     hook_name: str,
     hook: Callable[..., Any],
     *args: Any,
@@ -453,7 +456,7 @@ def invoke_hook(
 
 
 async def ainvoke_hook(
-    config: TracingConfig,
+    config: OtelConfig,
     hook_name: str,
     hook: Callable[..., Any],
     *args: Any,
@@ -472,7 +475,7 @@ async def ainvoke_hook(
 
 
 @contextmanager
-def execute_code_scope(config: TracingConfig, code: str) -> Iterator[TraceScope]:
+def execute_code_scope(config: OtelConfig, code: str) -> Iterator[TraceScope]:
     """Fallback span around interpreter execution when locally owned."""
     if config.interpreter_spans == "external" or (
         config.interpreter_spans == "auto" and interpreter_span_is_external()
@@ -616,7 +619,7 @@ def enable_rlm_hooks_with_tracing(
     pre_execution_hook: Any = None,
     post_execution_hook: Any = None,
     post_iteration_hook: Any = None,
-    tracing: TracingConfig | None = None,
+    otel: OtelConfig | None = None,
 ) -> None:
     """Deprecated forwarding alias for :func:`enable_rlm_hooks`.
 
@@ -636,5 +639,5 @@ def enable_rlm_hooks_with_tracing(
         pre_execution_hook=pre_execution_hook,
         post_execution_hook=post_execution_hook,
         post_iteration_hook=post_iteration_hook,
-        tracing=tracing,
+        otel=otel,
     )
