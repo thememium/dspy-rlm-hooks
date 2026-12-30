@@ -10,7 +10,7 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 from dspy_rlm_hooks import mlflow as configure_mlflow
-from dspy_rlm_hooks import mlflow_integration as integration
+from dspy_rlm_hooks.tracing import mlflow_integration as integration
 
 
 def _install_fake_mlflow(monkeypatch):

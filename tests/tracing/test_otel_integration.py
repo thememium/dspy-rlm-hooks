@@ -5,7 +5,7 @@ from __future__ import annotations
 from types import SimpleNamespace
 
 from dspy_rlm_hooks import otel
-from dspy_rlm_hooks import otel_integration as integration
+from dspy_rlm_hooks.tracing import otel_integration as integration
 
 
 class _FakeProvider:
