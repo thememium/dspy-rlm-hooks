@@ -8,6 +8,9 @@
   OpenTelemetry is optional via the `tracing` extra; application owns the OTEL
   SDK and providers. Adds the `TracingConfig` policy. MLflow is no longer
   detected or imported.
+- Optional `from dspy_rlm_hooks import mlflow` helper and `mlflow` extra
+  provide shared-provider, experiment destination, and DSPy autolog setup
+  (autolog flags default to `True`).
 
 ### 💥 Breaking changes
 

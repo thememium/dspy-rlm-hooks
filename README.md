@@ -124,6 +124,13 @@ uv add "dspy-rlm-hooks[tracing]"
 # or: pip install "dspy-rlm-hooks[tracing]"
 ```
 
+To send traces to MLflow, install the MLflow extra instead:
+
+```bash
+uv add "dspy-rlm-hooks[mlflow]"
+# or: pip install "dspy-rlm-hooks[mlflow]"
+```
+
 ### Basic Usage
 
 ```python
@@ -309,12 +316,60 @@ If DSPy interpreter callbacks already own interpreter spans, set
 `dspy_rlm_hooks.core.external_interpreter_spans()`. The library never
 installs, replaces, flushes, or shuts down global OTEL providers.
 
-**Migration from MLflow auto-detection:** MLflow is no longer imported or
-detected at runtime. `enable_rlm_hooks_with_tracing` remains as a deprecated
-forwarding alias and does not raise when MLflow is absent. Applications that
-want MLflow traces should configure a shared OTEL `TracerProvider` in their own
-code (see MLflow's OpenTelemetry integration docs) rather than relying on this
-library to configure it.
+### MLflow Tracing
+
+Install the optional MLflow extra:
+
+```bash
+uv add "dspy-rlm-hooks[mlflow]"
+```
+
+Call the `mlflow` helper once before running the RLM:
+
+```python
+import dspy
+from dspy_rlm_hooks import enable_rlm_hooks, mlflow
+
+mlflow(
+    tracking_uri="http://localhost:5000",
+    experiment="RLM-Optimization",
+)
+
+rlm = dspy.RLM("question -> answer")
+
+def load_context(iteration, variables, history, input_args):
+    ...
+
+enable_rlm_hooks(rlm, pre_iteration_hook=load_context)
+
+result = rlm(question="What is 2 + 2?")
+```
+
+What `mlflow(...)` configures:
+
+- installs a global OpenTelemetry `TracerProvider` if none is already set
+- points MLflow at `tracking_uri`
+- selects the experiment and sets the trace destination
+- enables DSPy/MLflow autologging
+
+Autologging options default to enabled:
+
+| Argument | Default | Purpose |
+| --- | --- | --- |
+| `log_compiles` | `True` | Log optimizer compile traces |
+| `log_evals` | `True` | Log evaluation traces |
+| `log_traces_from_compile` | `True` | Capture traces during compile |
+| `autolog` | `True` | Master switch for DSPy autologging |
+
+Explicit arguments win; otherwise `MLFLOW_TRACKING_URI` and
+`MLFLOW_EXPERIMENT_NAME` are read from the environment. The helper sets
+`MLFLOW_USE_DEFAULT_TRACER_PROVIDER=false` and leaves an existing application
+provider untouched.
+
+MLflow is optional: importing `mlflow` from the package has no side effects,
+and calling it without the extra raises an install hint. The older
+`enable_rlm_hooks_with_tracing` remains a deprecated forwarding alias and does
+not import or require MLflow.
 
 ### Disabling Hooks
 
