@@ -57,7 +57,7 @@ from dspy_rlm_hooks.core import (
     disable_rlm_hooks,
     enable_rlm_hooks_with_tracing,
 )
-from dspy_rlm_hooks.core.tracing import TracingConfig
+from dspy_rlm_hooks.core.tracing import OtelConfig, TracingConfig
 from dspy_rlm_hooks.speculation.config import SpeculationConfig, SpeculationPolicy
 from dspy_rlm_hooks.speculation.integration import (
     disable_rlm_speculation,
@@ -75,7 +75,7 @@ def enable_rlm_hooks(
     pre_execution_hook: PreExecutionHook | None = None,
     post_execution_hook: PostExecutionHook | None = None,
     post_iteration_hook: PostIterationHook | None = None,
-    tracing: TracingConfig | None = None,
+    otel: OtelConfig | None = None,
 ) -> None:
     """Enable RLM lifecycle hooks with native OpenTelemetry instrumentation.
 
@@ -91,7 +91,30 @@ def enable_rlm_hooks(
         pre_execution_hook=pre_execution_hook,
         post_execution_hook=post_execution_hook,
         post_iteration_hook=post_iteration_hook,
-        tracing=tracing,
+        otel=otel,
+    )
+
+
+def otel(
+    endpoint: str | None = None,
+    *,
+    tracer_provider: Any | None = None,
+    service_name: str | None = None,
+    headers: dict[str, str] | None = None,
+) -> Any:
+    """Send traces to any OTLP/HTTP backend with one call.
+
+    Installs a ``TracerProvider`` with an OTLP HTTP exporter only when the
+    process does not already have one. Requires the optional tracing extra:
+    ``dspy-rlm-hooks[tracing]``.
+    """
+    from dspy_rlm_hooks.otel_integration import configure_otel_tracing
+
+    return configure_otel_tracing(
+        endpoint=endpoint,
+        tracer_provider=tracer_provider,
+        service_name=service_name,
+        headers=headers,
     )
 
 
@@ -141,9 +164,11 @@ __all__ = [
     "PostExecutionOutput",
     "PostIterationOutput",
     "RLMHook",
+    "OtelConfig",
     "TracingConfig",
     "enable_rlm_hooks",
     "enable_rlm_hooks_with_tracing",
+    "otel",
     "mlflow",
     "disable_rlm_hooks",
     "enable_rlm_speculation",
