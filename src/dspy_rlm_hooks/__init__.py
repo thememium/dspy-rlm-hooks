@@ -95,6 +95,35 @@ def enable_rlm_hooks(
     )
 
 
+def mlflow(
+    *,
+    tracking_uri: str | None = None,
+    experiment: str | None = None,
+    tracer_provider: Any | None = None,
+    autolog: bool = True,
+    log_compiles: bool = True,
+    log_evals: bool = True,
+    log_traces_from_compile: bool = True,
+) -> Any:
+    """Configure MLflow tracing on the shared global OpenTelemetry provider.
+
+    Requires the optional MLflow extra: ``dspy-rlm-hooks[mlflow]``. Leaves an
+    existing application tracer provider untouched and returns the MLflow
+    experiment.
+    """
+    from dspy_rlm_hooks.mlflow_integration import configure_mlflow_tracing
+
+    return configure_mlflow_tracing(
+        tracking_uri=tracking_uri,
+        experiment=experiment,
+        tracer_provider=tracer_provider,
+        autolog=autolog,
+        log_compiles=log_compiles,
+        log_evals=log_evals,
+        log_traces_from_compile=log_traces_from_compile,
+    )
+
+
 try:
     from importlib.metadata import version
 
@@ -115,6 +144,7 @@ __all__ = [
     "TracingConfig",
     "enable_rlm_hooks",
     "enable_rlm_hooks_with_tracing",
+    "mlflow",
     "disable_rlm_hooks",
     "enable_rlm_speculation",
     "disable_rlm_speculation",
