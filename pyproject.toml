@@ -78,7 +78,11 @@ exclude = ["venv", "\\.venv", "tests", "\\.git"]
 ignore_notebooks = true
 
 [tool.ty.analysis]
-allowed-unresolved-imports = ["predict_rlm"]
+allowed-unresolved-imports = [
+    "predict_rlm",
+    "mlflow",
+    "mlflow.entities.trace_location",
+]
 
 [tool.coverage.report]
 fail_under = 100
