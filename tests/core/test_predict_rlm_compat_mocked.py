@@ -1162,3 +1162,49 @@ class TestFullLifecycle:
 
         assert mock_predict_rlm_instance._execute_iteration is original_exec
         assert not hasattr(mock_predict_rlm_instance, "_hook_originals")
+
+
+class TestWrapperFailurePaths:
+    def test_sync_wrapper_records_cancellation_and_reraises(
+        self, mock_predict_rlm_instance
+    ):
+        mock = mock_predict_rlm_instance
+        mock._execute_iteration = MagicMock(side_effect=asyncio.CancelledError())
+        enable_predict_rlm_hooks(mock)
+        repl = MagicMock()
+        repl.repl_globals = ""
+        with pytest.raises(asyncio.CancelledError):
+            mock._execute_iteration(repl, [], MagicMock(), 0, {}, ["answer"])
+
+    def test_sync_wrapper_records_failure_and_reraises(self, mock_predict_rlm_instance):
+        mock = mock_predict_rlm_instance
+        mock._execute_iteration = MagicMock(side_effect=RuntimeError("sync boom"))
+        enable_predict_rlm_hooks(mock)
+        repl = MagicMock()
+        repl.repl_globals = ""
+        with pytest.raises(RuntimeError, match="sync boom"):
+            mock._execute_iteration(repl, [], MagicMock(), 0, {}, ["answer"])
+
+    @pytest.mark.asyncio
+    async def test_async_wrapper_records_cancellation_and_reraises(
+        self, mock_predict_rlm_instance
+    ):
+        mock = mock_predict_rlm_instance
+        mock._aexecute_iteration = AsyncMock(side_effect=asyncio.CancelledError())
+        enable_predict_rlm_hooks(mock)
+        repl = MagicMock()
+        repl.repl_globals = ""
+        with pytest.raises(asyncio.CancelledError):
+            await mock._aexecute_iteration(repl, [], MagicMock(), 0, {}, ["answer"])
+
+    @pytest.mark.asyncio
+    async def test_async_wrapper_records_failure_and_reraises(
+        self, mock_predict_rlm_instance
+    ):
+        mock = mock_predict_rlm_instance
+        mock._aexecute_iteration = AsyncMock(side_effect=RuntimeError("async boom"))
+        enable_predict_rlm_hooks(mock)
+        repl = MagicMock()
+        repl.repl_globals = ""
+        with pytest.raises(RuntimeError, match="async boom"):
+            await mock._aexecute_iteration(repl, [], MagicMock(), 0, {}, ["answer"])

@@ -13,6 +13,7 @@ from __future__ import annotations
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from dspy.primitives.repl_types import REPLHistory
 
 from dspy_rlm_hooks.core.patcher import _max_iterations
 from dspy_rlm_hooks.core.predict_rlm_compat import enable_predict_rlm_hooks
@@ -74,3 +75,101 @@ class TestAsyncPersistentPythonCode:
         )
 
         assert repl.repl_globals == "import os"
+
+
+class TestTerminationReason:
+    def test_history_type_import_failure_falls_back_to_submitted(self, monkeypatch):
+        from types import SimpleNamespace
+
+        from dspy_rlm_hooks.core import patcher
+
+        def broken_history_type():
+            raise RuntimeError("no dspy")
+
+        monkeypatch.setattr(patcher, "_repl_history_type", broken_history_type)
+        assert (
+            patcher._termination_reason(SimpleNamespace(), "result", 0) == "submitted"
+        )
+
+    def test_history_at_last_iteration_returns_max_iterations(self):
+        from types import SimpleNamespace
+
+        from dspy.primitives.repl_types import REPLHistory
+
+        from dspy_rlm_hooks.core import patcher
+
+        rlm = SimpleNamespace(max_iters=1)
+        assert (
+            patcher._termination_reason(rlm, REPLHistory(entries=[]), 0)
+            == "max_iterations"
+        )
+
+
+class TestIterationCancellationAndFailure:
+    def test_sync_iteration_records_cancel_and_reraises(self, monkeypatch):
+        import asyncio
+        from types import SimpleNamespace
+
+        from dspy_rlm_hooks.core import patcher
+
+        def boom(*args, **kwargs):
+            raise asyncio.CancelledError()
+
+        monkeypatch.setattr(patcher, "_execute_iteration_impl", boom)
+        rlm = SimpleNamespace(max_iters=2)
+        with pytest.raises(asyncio.CancelledError):
+            patcher._execute_iteration(
+                rlm, None, [], REPLHistory(entries=[]), 0, {}, []
+            )
+
+    @pytest.mark.asyncio
+    async def test_async_iteration_records_cancel_and_reraises(self, monkeypatch):
+        import asyncio
+        from types import SimpleNamespace
+
+        from dspy_rlm_hooks.core import patcher
+
+        async def boom(*args, **kwargs):
+            raise asyncio.CancelledError()
+
+        monkeypatch.setattr(patcher, "_aexecute_iteration_impl", boom)
+        rlm = SimpleNamespace(max_iters=2)
+        with pytest.raises(asyncio.CancelledError):
+            await patcher._aexecute_iteration(
+                rlm, None, [], REPLHistory(entries=[]), 0, {}, []
+            )
+
+    @pytest.mark.asyncio
+    async def test_async_iteration_records_failure_and_reraises(self, monkeypatch):
+        from types import SimpleNamespace
+
+        from dspy_rlm_hooks.core import patcher
+
+        async def boom(*args, **kwargs):
+            raise RuntimeError("iteration failed")
+
+        monkeypatch.setattr(patcher, "_aexecute_iteration_impl", boom)
+        rlm = SimpleNamespace(max_iters=2)
+        with pytest.raises(RuntimeError, match="iteration failed"):
+            await patcher._aexecute_iteration(
+                rlm, None, [], REPLHistory(entries=[]), 0, {}, []
+            )
+
+
+def test_enable_rlm_hooks_reattaches_speculation_wrappers(mock_rlm):
+    from dspy_rlm_hooks import disable_rlm_hooks, enable_rlm_hooks
+
+    spec_iter = MagicMock()
+    spec_aiter = MagicMock()
+    mock_rlm._speculation_execute_iteration_wrapper = spec_iter
+    mock_rlm._speculation_aexecute_iteration_wrapper = spec_aiter
+
+    enable_rlm_hooks(mock_rlm)
+
+    try:
+        assert mock_rlm._execute_iteration is spec_iter
+        assert mock_rlm._aexecute_iteration is spec_aiter
+        assert mock_rlm._speculation_original_execute_iteration is not None
+        assert mock_rlm._speculation_original_aexecute_iteration is not None
+    finally:
+        disable_rlm_hooks(mock_rlm)

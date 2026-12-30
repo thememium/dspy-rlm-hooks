@@ -196,6 +196,7 @@ def test_opt_in_content_capture_is_never_truncated(otel_env, mock_repl, mock_his
 
     long_code = "y = 2\n" * 1000
     long_context = "context " * 1000
+    long_result = "result\n" * 1000
 
     def pre_iteration(iteration, variables, history, input_args):
         return PreIterationOutput(
@@ -203,9 +204,15 @@ def test_opt_in_content_capture_is_never_truncated(otel_env, mock_repl, mock_his
             prompt_context=long_context,
         )
 
+    def post_execution(iteration, code, result, variables, history, input_args):
+        return PostExecutionOutput(
+            result={"text": long_result, "items": list(range(100))}
+        )
+
     enable_rlm_hooks(
         rlm,
         pre_iteration_hook=pre_iteration,
+        post_execution_hook=post_execution,
         otel=OtelConfig(capture_code=True, capture_inputs=True),
     )
     rlm._execute_iteration(mock_repl, [], mock_history, 0, {}, ["answer"])
@@ -213,6 +220,10 @@ def test_opt_in_content_capture_is_never_truncated(otel_env, mock_repl, mock_his
     assert pre.attributes["rlm.code"] == long_code
     assert pre.attributes["rlm.prompt_context"] == long_context
     assert pre.attributes["rlm.variables.injected"] == 0
+    post = _by_name(otel_env, "rlm.hook.post_execution")[0]
+    preview = post.attributes["rlm.result.preview"]
+    assert preview["text"] == long_result
+    assert list(preview["items"]) == list(range(100))
 
 
 def test_hook_exception_records_type_not_message(otel_env, mock_repl, mock_history):
@@ -393,3 +404,167 @@ print("ok")
     )
     assert result.returncode == 0, result.stderr
     assert result.stdout.strip().endswith("ok")
+
+
+def test_otel_config_rejects_invalid_interpreter_spans():
+    from typing import Any, cast
+
+    with pytest.raises(ValueError, match="interpreter_spans must be"):
+        OtelConfig(interpreter_spans=cast(Any, "bogus"))
+
+
+def test_noop_metric_absorbs_measurements():
+    from dspy_rlm_hooks.core import tracing
+
+    metric = tracing._NoopMetric()
+    assert metric.add(1, {"tool.name": "x"}) is None
+    assert metric.record(1.5, {"tool.name": "x"}) is None
+
+
+def test_tracer_and_instrument_noop_without_otel(monkeypatch):
+    from dspy_rlm_hooks.core import tracing
+
+    monkeypatch.setattr(tracing, "_OTEL_AVAILABLE", False)
+    tracing._tracer.cache_clear()
+    try:
+        assert tracing._tracer() is None
+        assert tracing._instrument("iteration.count") is tracing._NOOP_METRIC
+    finally:
+        tracing._tracer.cache_clear()
+
+
+def test_sanitize_text_handles_unrepresentable_values():
+    from dspy_rlm_hooks.core import tracing
+
+    class BadRepr:
+        def __repr__(self):
+            raise RuntimeError("cannot represent")
+
+    assert tracing.sanitize_text(BadRepr()) == "<unrepresentable BadRepr>"
+
+
+def test_annotate_hook_early_returns():
+    from dspy_rlm_hooks.core import tracing
+
+    config = OtelConfig()
+    span = MagicMock()
+    calls = []
+    span.set_attribute.side_effect = lambda key, value: calls.append((key, value))
+
+    scope = tracing.TraceScope(span, config)
+    tracing._annotate_hook(
+        tracing._NoopScope(), "pre_iteration", (0, [], [], {}), None, config
+    )
+    tracing._annotate_hook(scope, "unknown_hook", (), None, config)
+    tracing._annotate_hook(scope, "pre_iteration", (0, [], [], {}), None, config)
+
+    assert calls == [
+        ("rlm.iteration.index", 1),
+        ("rlm.variables.count", 0),
+        ("rlm.history.count", 0),
+    ]
+
+
+def test_run_sync_creates_new_loop_when_loop_running(monkeypatch):
+    from dspy_rlm_hooks.core import tracing
+
+    loop = MagicMock()
+    loop.run_until_complete.return_value = 7
+    monkeypatch.setattr(tracing.asyncio, "get_running_loop", lambda: MagicMock())
+    monkeypatch.setattr(tracing.asyncio, "new_event_loop", lambda: loop)
+
+    async def value():
+        return 7
+
+    coro = value()
+    try:
+        assert tracing._run_sync(coro) == 7
+    finally:
+        coro.close()
+    loop.run_until_complete.assert_called_once_with(coro)
+    loop.close.assert_called_once()
+
+
+@pytest.mark.asyncio
+async def test_ainvoke_hook_records_error_and_reraises():
+    from dspy_rlm_hooks.core import tracing
+
+    async def boom(*args):
+        raise ValueError("hook failed")
+
+    with pytest.raises(ValueError, match="hook failed"):
+        await tracing.ainvoke_hook(
+            OtelConfig(enabled=False),
+            "pre_iteration",
+            boom,
+            0,
+            [],
+            [],
+            {},
+        )
+
+
+def test_speculation_execute_scope_records_failure_and_cancellation(otel_env):
+    from dspy_rlm_hooks.core import tracing
+
+    with pytest.raises(RuntimeError, match="boom"):
+        with tracing.speculation_execute_scope("tool", 1, "shadow"):
+            raise RuntimeError("boom")
+
+    with pytest.raises(asyncio.CancelledError):
+        with tracing.speculation_execute_scope("tool", 2, "shadow"):
+            raise asyncio.CancelledError()
+
+    statuses = [
+        span.attributes["rlm.speculation.status"]
+        for span in _by_name(otel_env, "rlm.speculation.execute")
+    ]
+    assert statuses == ["failed", "cancelled"]
+
+
+def test_speculation_claim_scope_records_error_and_reraises():
+    from dspy_rlm_hooks.core import tracing
+
+    with pytest.raises(ValueError, match="claim failed"):
+        with tracing.speculation_claim_scope("tool"):
+            raise ValueError("claim failed")
+
+
+def test_link_claim_to_execution_ignores_span_link_errors():
+    from dspy_rlm_hooks.core import tracing
+
+    span = MagicMock()
+    span.add_link.side_effect = RuntimeError("link unsupported")
+    scope = tracing.TraceScope(span, tracing.DEFAULT_TRACING_CONFIG)
+    span_context = MagicMock()
+    span_context.is_valid = True
+
+    tracing.link_claim_to_execution(scope, span_context)
+
+    span.add_link.assert_called_once_with(span_context)
+
+
+def test_current_span_context_valid_and_unavailable(monkeypatch):
+    from dspy_rlm_hooks.core import tracing
+
+    with trace.get_tracer("test").start_as_current_span("active") as span:
+        current = tracing.current_span_context()
+        assert current is not None
+        assert current.span_id == span.get_span_context().span_id
+    assert tracing.current_span_context() is None
+
+    monkeypatch.setattr(tracing, "_OTEL_AVAILABLE", False)
+    assert tracing.current_span_context() is None
+
+
+def test_deprecated_enable_rlm_hooks_with_tracing(mock_repl, mock_history):
+    from dspy_rlm_hooks.core.tracing import enable_rlm_hooks_with_tracing
+
+    rlm = _make_rlm(mock_repl, mock_history)
+    with pytest.warns(DeprecationWarning, match="deprecated"):
+        enable_rlm_hooks_with_tracing(rlm)
+    try:
+        result = rlm._execute_iteration(mock_repl, [], mock_history, 0, {}, ["answer"])
+        assert result is mock_history
+    finally:
+        disable_rlm_hooks(rlm)

@@ -196,3 +196,54 @@ print("ok")
     )
     assert result.returncode == 0, result.stderr
     assert result.stdout.strip().endswith("ok")
+
+
+def test_import_required_loads_sdk_trace_and_rejects_unknown():
+    import opentelemetry.sdk.trace as sdk_trace
+    import pytest
+
+    assert (
+        integration._import_required("opentelemetry.sdk.trace", "mlflow") is sdk_trace
+    )
+    with pytest.raises(ImportError, match="bogus is required for MLflow tracing"):
+        integration._import_required("bogus", "mlflow")
+
+
+def test_ensure_provider_uses_explicit_tracer_provider():
+    set_calls = []
+    fake_trace = SimpleNamespace(
+        set_tracer_provider=lambda provider: set_calls.append(provider)
+    )
+
+    integration._ensure_tracer_provider(fake_trace, "explicit-provider")
+    assert set_calls == ["explicit-provider"]
+
+
+def test_configure_warns_when_trace_location_unavailable(monkeypatch, caplog):
+    import logging
+
+    fake_mlflow = _install_fake_mlflow(monkeypatch)
+    monkeypatch.setattr(integration, "_ensure_tracer_provider", lambda *a: None)
+    location_module = sys.modules["mlflow.entities.trace_location"]
+    delattr(location_module, "MlflowExperimentLocation")
+
+    with caplog.at_level(logging.WARNING):
+        exp = integration.configure_mlflow_tracing(autolog=False)
+
+    assert exp.experiment_id == "exp-1"
+    fake_mlflow.tracing.set_destination.assert_not_called()
+    assert "tracing destination setup is unavailable" in caplog.text
+
+
+def test_configure_warns_when_dspy_autolog_unavailable(monkeypatch, caplog):
+    import logging
+
+    fake_mlflow = _install_fake_mlflow(monkeypatch)
+    monkeypatch.setattr(integration, "_ensure_tracer_provider", lambda *a: None)
+    fake_mlflow.dspy = SimpleNamespace()
+
+    with caplog.at_level(logging.WARNING):
+        exp = integration.configure_mlflow_tracing()
+
+    assert exp.experiment_id == "exp-1"
+    assert "DSPy autologging is unavailable" in caplog.text

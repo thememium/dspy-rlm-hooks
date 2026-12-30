@@ -123,3 +123,49 @@ def test_public_otel_helper_forwards_arguments(monkeypatch):
         "service_name": "svc",
         "headers": {"a": "b"},
     }
+
+
+def test_import_required_loads_each_otel_module_and_rejects_unknown():
+    import opentelemetry.exporter.otlp.proto.http.trace_exporter as exporter
+    import opentelemetry.sdk.resources as resources
+    import opentelemetry.sdk.trace as sdk_trace
+    import opentelemetry.sdk.trace.export as sdk_export
+    import opentelemetry.trace as otel_trace
+
+    assert integration._import_required("opentelemetry.trace", "otel") is otel_trace
+    assert integration._import_required("opentelemetry.sdk.trace", "otel") is sdk_trace
+    assert (
+        integration._import_required("opentelemetry.sdk.trace.export", "otel")
+        is sdk_export
+    )
+    assert (
+        integration._import_required("opentelemetry.sdk.resources", "otel") is resources
+    )
+    assert (
+        integration._import_required(
+            "opentelemetry.exporter.otlp.proto.http.trace_exporter", "otel"
+        )
+        is exporter
+    )
+    import pytest
+
+    with pytest.raises(
+        ImportError, match="bogus is required for OpenTelemetry tracing"
+    ):
+        integration._import_required("bogus", "otel")
+
+
+def test_configure_otel_uses_explicit_tracer_provider(monkeypatch):
+    set_calls = []
+    trace_module = SimpleNamespace(
+        set_tracer_provider=lambda provider: set_calls.append(provider)
+    )
+    monkeypatch.setattr(
+        integration, "_import_required", lambda module_name, extra: trace_module
+    )
+
+    provider = object()
+    result = integration.configure_otel_tracing(tracer_provider=provider)
+
+    assert result is provider
+    assert set_calls == [provider]
