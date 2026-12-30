@@ -16,7 +16,11 @@ from dspy_rlm_hooks.core.predict_rlm_compat import (
     disable_predict_rlm_hooks,
     enable_predict_rlm_hooks,
 )
-from dspy_rlm_hooks.core.tracing import enable_rlm_hooks_with_tracing
+from dspy_rlm_hooks.core.tracing import (
+    TracingConfig,
+    enable_rlm_hooks_with_tracing,
+    external_interpreter_spans,
+)
 from dspy_rlm_hooks.core.types import (
     PostExecutionHook,
     PostExecutionOutput,
@@ -39,6 +43,8 @@ __all__ = [
     "PostExecutionOutput",
     "PostIterationOutput",
     "RLMHook",
+    "TracingConfig",
+    "external_interpreter_spans",
     "enable_rlm_hooks",
     "disable_rlm_hooks",
     "enable_rlm_hooks_with_tracing",
