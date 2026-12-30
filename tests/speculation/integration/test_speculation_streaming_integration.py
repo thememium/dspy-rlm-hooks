@@ -128,6 +128,57 @@ def test_streaming_claim_no_recall(mock_rlm, mock_repl):
     assert real_calls == ["hello"]
 
 
+def test_streaming_claim_raw_code_without_fences(mock_rlm, mock_repl):
+    """Adapter-streamed raw Python (no ```repl fence) still reaches the shadow."""
+    real_calls = []
+
+    def llm_query(prompt):
+        real_calls.append(prompt)
+        return f"r:{prompt}"
+
+    _setup_real(mock_rlm, mock_repl, {"llm_query": llm_query})
+    enable_rlm_speculation(mock_rlm, max_inflight=4)
+
+    _maybe_begin_streaming_turn(mock_rlm, mock_repl, {})
+    turn = mock_rlm._active_stream_turn
+    for chunk in ("x = ", "llm_query('hello')", "\n"):
+        turn.feed_code(chunk)
+    mock_rlm._streaming_fed_any = True
+
+    mock_rlm._execute_code(mock_repl, "x = llm_query('hello')\n", {})
+
+    kinds = [kind for kind, _ in mock_rlm._speculator.bus.history]
+    assert "dispatch" in kinds
+    assert "claim_hit" in kinds
+    assert real_calls == ["hello"]
+
+
+def test_streaming_claim_fenced_code_via_feed_code(mock_rlm, mock_repl):
+    """Already-fenced adapter streams keep working through feed_code."""
+    real_calls = []
+
+    def llm_query(prompt):
+        real_calls.append(prompt)
+        return f"r:{prompt}"
+
+    _setup_real(mock_rlm, mock_repl, {"llm_query": llm_query})
+    enable_rlm_speculation(mock_rlm, max_inflight=4)
+
+    _maybe_begin_streaming_turn(mock_rlm, mock_repl, {})
+    turn = mock_rlm._active_stream_turn
+    turn.feed_code("```repl\n")
+    turn.feed_code("x = llm_query('hello')\n")
+    turn.feed_code("```\n")
+    mock_rlm._streaming_fed_any = True
+
+    mock_rlm._execute_code(mock_repl, "x = llm_query('hello')\n", {})
+
+    kinds = [kind for kind, _ in mock_rlm._speculator.bus.history]
+    assert "dispatch" in kinds
+    assert "claim_hit" in kinds
+    assert real_calls == ["hello"]
+
+
 def test_streaming_top_up_when_no_content(mock_rlm, mock_repl):
     real_calls = []
 
@@ -421,6 +472,28 @@ def test_generate_action_streams_code_deltas(monkeypatch, mock_rlm):
     result = wrapper("variables_info", "hist", "1")
     assert result is pred
     assert "".join(fed) == "```repl\nx = llm_query('hi')\n```\n"
+    assert mock_rlm._streaming_fed_any is True
+
+
+def test_generate_action_feed_item_uses_feed_code(mock_rlm):
+    class FakeTurn:
+        def __init__(self):
+            self.code_chunks = []
+
+        def feed(self, chunk):
+            raise AssertionError("raw code must go through feed_code")
+
+        def feed_code(self, chunk):
+            self.code_chunks.append(chunk)
+
+    turn = FakeTurn()
+    mock_rlm._active_stream_turn = turn
+    mock_rlm._streaming_fed_any = False
+
+    item = StreamResponse("ga", "code", "x = 1\n", False)
+    wrapper = _StreamingGenerateAction(mock_rlm)
+    assert wrapper._feed_item(item) is True
+    assert turn.code_chunks == ["x = 1\n"]
     assert mock_rlm._streaming_fed_any is True
 
 

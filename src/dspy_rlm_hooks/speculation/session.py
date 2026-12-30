@@ -417,6 +417,8 @@ class StreamTurn:
     _last_tail: str = ""
     _pending: list[Segment] = field(default_factory=list)
     _dispatch_context: Any = None
+    _code_prefix: str = ""
+    _code_fenced: bool | None = None
 
     @property
     def _hook_names(self) -> set[str] | frozenset[str]:
@@ -458,6 +460,39 @@ class StreamTurn:
             if tail.strip() and tail != self._last_tail and self._peek_worthwhile(tail):
                 self._last_tail = tail
                 self._acquire().feed_peek(tail)
+
+    def feed_code(self, delta: str) -> None:
+        """Feed a streamed ``code`` field delta, fencing raw Python when needed.
+
+        The segmenter only emits statements inside a Python fence, but not
+        every RLM adapter wraps its streamed ``code`` output in markdown
+        fences (XMLAdapter/ChatAdapter stream raw Python). Detect the stream
+        prefix once: pass through code that is already fenced, otherwise open
+        a synthetic ``repl`` fence for the rest of the stream. ``end()`` closes
+        an unclosed raw block through ``segmenter.finish()``.
+        """
+        if self._code_fenced is None:
+            self._code_prefix += delta
+            stripped = self._code_prefix.lstrip()
+            if not stripped:
+                return
+            if stripped.startswith("```"):
+                if "\n" not in stripped:
+                    return  # wait for the fence line to finish
+                self._code_fenced = True
+                data = self._code_prefix
+                self._code_prefix = ""
+                self.feed(data)
+                return
+            if stripped.startswith("`") and len(stripped) < 3:
+                return  # may still be the start of a ``` fence
+            self._code_fenced = False
+            data = self._code_prefix
+            self._code_prefix = ""
+            self.feed("```repl\n")
+            self.feed(data)
+            return
+        self.feed(delta)
 
     def _peek_worthwhile(self, tail: str) -> bool:
         if len(tail) > 12_000:

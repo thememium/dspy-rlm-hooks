@@ -238,7 +238,10 @@ class _StreamingGenerateAction:
             if item.signature_field_name == "code":
                 turn = getattr(self._rlm, "_active_stream_turn", None)
                 if turn is not None:
-                    turn.feed(item.chunk)
+                    if hasattr(type(turn), "feed_code"):
+                        turn.feed_code(item.chunk)
+                    else:
+                        turn.feed(item.chunk)
                     self._rlm._streaming_fed_any = True
             return True
         return False
