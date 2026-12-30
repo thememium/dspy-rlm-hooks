@@ -293,7 +293,7 @@ Hooks emit these spans: `rlm.iteration`, `rlm.hook.pre_iteration`,
 `rlm.hook.post_iteration`, `rlm.execute_code` (local interpreter fallback),
 `rlm.speculation.execute`, and `rlm.speculation.claim`.
 
-Tracing captures everything (bounded and sanitized) by default. Override only
+Tracing captures everything (sanitized and never truncated) by default. Override only
 what you need:
 
 ```python

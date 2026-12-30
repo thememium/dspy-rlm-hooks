@@ -191,11 +191,17 @@ def test_default_telemetry_contains_no_content(otel_env, mock_repl, mock_history
             assert secret not in str(value), f"{key} leaked content"
 
 
-def test_opt_in_content_capture_is_bounded(otel_env, mock_repl, mock_history):
+def test_opt_in_content_capture_is_never_truncated(otel_env, mock_repl, mock_history):
     rlm = _make_rlm(mock_repl, mock_history)
 
+    long_code = "y = 2\n" * 1000
+    long_context = "context " * 1000
+
     def pre_iteration(iteration, variables, history, input_args):
-        return PreIterationOutput(python_code="y = 2")
+        return PreIterationOutput(
+            python_code=long_code,
+            prompt_context=long_context,
+        )
 
     enable_rlm_hooks(
         rlm,
@@ -204,7 +210,8 @@ def test_opt_in_content_capture_is_bounded(otel_env, mock_repl, mock_history):
     )
     rlm._execute_iteration(mock_repl, [], mock_history, 0, {}, ["answer"])
     pre = _by_name(otel_env, "rlm.hook.pre_iteration")[0]
-    assert pre.attributes["rlm.code"] == "y = 2"
+    assert pre.attributes["rlm.code"] == long_code
+    assert pre.attributes["rlm.prompt_context"] == long_context
     assert pre.attributes["rlm.variables.injected"] == 0
 
 

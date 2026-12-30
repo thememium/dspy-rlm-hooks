@@ -66,7 +66,7 @@ class OtelConfig:
     * ``"local"`` — always emit the local ``rlm.execute_code`` span.
     * ``"external"`` — never emit it (e.g. DSPy interpreter callbacks own it).
 
-    Content fields default to on; captures are bounded and sanitized. Override
+    Content fields default to on; captures are sanitized and never truncated. Override
     individual fields to disable them for a specific RLM instance.
     """
 
@@ -87,8 +87,6 @@ class OtelConfig:
 DEFAULT_TRACING_CONFIG = OtelConfig()
 # Backwards-compatible alias; new code should use OtelConfig.
 TracingConfig = OtelConfig
-
-_CONTENT_LIMIT = 4096
 
 
 class _NoopMetric:
@@ -199,31 +197,24 @@ def get_tracing_config(rlm: Any) -> OtelConfig:
     return config if isinstance(config, OtelConfig) else DEFAULT_TRACING_CONFIG
 
 
-def _truncate(text: str, limit: int = _CONTENT_LIMIT) -> str:
-    if len(text) <= limit:
-        return text
-    return text[:limit] + f"...[truncated {len(text) - limit} chars]"
-
-
 def sanitize_text(value: Any) -> str:
-    """Bounded string rendering for opt-in content capture."""
+    """Full string rendering for opt-in content capture."""
     try:
-        text = value if isinstance(value, str) else repr(value)
+        return value if isinstance(value, str) else repr(value)
     except Exception:
-        text = f"<unrepresentable {type(value).__name__}>"
-    return _truncate(text)
+        return f"<unrepresentable {type(value).__name__}>"
 
 
 def sanitize_value(value: Any) -> Any:
-    """Bounded, JSON-ish rendering for opt-in content capture."""
+    """Full, JSON-ish rendering for opt-in content capture."""
     if value is None or isinstance(value, (bool, int, float)):
         return value
     if isinstance(value, str):
         return sanitize_text(value)
     if isinstance(value, dict):
-        return {str(k)[:128]: sanitize_value(v) for k, v in list(value.items())[:64]}
+        return {str(k): sanitize_value(v) for k, v in value.items()}
     if isinstance(value, (list, tuple)):
-        return [sanitize_value(v) for v in list(value)[:64]]
+        return [sanitize_value(v) for v in value]
     return sanitize_text(value)
 
 
@@ -359,7 +350,7 @@ def _annotate_hook(
     result: Any,
     config: OtelConfig,
 ) -> None:
-    """Record bounded metadata for a completed hook call."""
+    """Record metadata for a completed hook call."""
     if scope.span is None:
         return
     # Common shape: (iteration, ..., variables, history, ...)
