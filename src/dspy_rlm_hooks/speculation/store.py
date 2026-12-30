@@ -17,6 +17,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
 
+from dspy_rlm_hooks.core.tracing import record_speculation_evicted
 from dspy_rlm_hooks.speculation.tool import SpecKey
 
 # The lifecycle states a speculation can be in. ``ready`` means the future has
@@ -54,6 +55,7 @@ class Speculation:
     dispatched_at: float | None = None  # monotonic() at enqueue time
     started_at: float | None = None  # monotonic() when a worker actually began
     resolved_at: float | None = None  # monotonic() timestamp
+    otel_span_context: Any = field(default=None, init=False, repr=False)
 
     def wait(self, timeout: float | None = None) -> bool:
         """Block on the ``done`` event; return True if the future resolved
@@ -111,6 +113,7 @@ class SpecStore:
                     del self._q[oldest.key]
             if oldest.state in ("pending", "running", "ready"):
                 oldest.state = "evicted"
+                record_speculation_evicted(oldest.key[0], "store_bound")
                 if oldest.cancel:
                     try:
                         oldest.cancel()
@@ -194,6 +197,7 @@ class SpecStore:
                     seen += 1
                     if seen > keep:
                         spec.state = "evicted"
+                        record_speculation_evicted(spec.key[0], reason)
                         if spec.cancel:
                             try:
                                 spec.cancel()
@@ -210,6 +214,7 @@ class SpecStore:
                 for spec in list(q):
                     if pred(spec) and spec.state in ("pending", "running", "ready"):
                         spec.state = "evicted"
+                        record_speculation_evicted(spec.key[0], reason)
                         if spec.cancel:
                             try:
                                 spec.cancel()

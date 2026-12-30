@@ -18,9 +18,16 @@ import threading
 import time
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
+from contextvars import copy_context
 from dataclasses import dataclass, field
 from typing import Any
 
+from dspy_rlm_hooks.core.tracing import (
+    record_speculation_budget_denied,
+    record_speculation_dispatched,
+    record_speculation_queue_wait,
+    speculation_execute_scope,
+)
 from dspy_rlm_hooks.speculation.budget import Budget
 from dspy_rlm_hooks.speculation.guards import (
     clear_current,
@@ -63,9 +70,10 @@ class EventBus:
     and notifies subscribers (used by the shadow runner to watch speculation
     resolutions for chained continuations)."""
 
-    def __init__(self) -> None:
+    def __init__(self, max_history: int = 10_000) -> None:
         self.history: list[tuple[str, dict]] = []
         self.record = True
+        self.max_history = max_history
         self._subs: list[Callable[[str, dict], None]] = []
         self._sub_lock = threading.Lock()
 
@@ -74,10 +82,20 @@ class EventBus:
         with self._sub_lock:
             self._subs.append(fn)
 
+    def unsubscribe(self, fn: Callable[[str, dict], None]) -> None:
+        """Remove a previously registered callback (idempotent)."""
+        with self._sub_lock:
+            try:
+                self._subs.remove(fn)
+            except ValueError:
+                pass
+
     def emit(self, kind: str, **data: Any) -> tuple[str, dict]:
         ev = (kind, data)
         if self.record:
             self.history.append(ev)
+            if self.max_history and len(self.history) > self.max_history:
+                del self.history[: len(self.history) - self.max_history]
         with self._sub_lock:
             subs = list(self._subs)
         for fn in subs:
@@ -264,6 +282,7 @@ class Launcher:
         """Fire the tool now; returns the :class:`Speculation`, or None if
         budget-denied."""
         if not self.budget.try_dispatch():
+            record_speculation_budget_denied(tool.name, source)
             self.bus.emit("note", msg=f"budget denied dispatch of {tool.name}")
             return None
         key = spec_key(tool, args, kwargs)
@@ -279,12 +298,17 @@ class Launcher:
             cancel_fn = tool.cancel_fn
             spec.cancel = lambda _s=spec, _f=cancel_fn: _f(_s)
         self.store.put(spec)
+        record_speculation_dispatched(tool.name, source)
         self.bus.emit("dispatch", key=key, seq=spec.seq, tool=tool.name, source=source)
 
         def run() -> None:
             with self._queued_lock:
                 self._queued -= 1
             spec.started_at = time.monotonic()  # excludes queue time
+            if spec.dispatched_at is not None:
+                record_speculation_queue_wait(
+                    tool.name, spec.started_at - spec.dispatched_at
+                )
             if spec.state == "evicted":
                 spec.done.set()
                 return
@@ -295,41 +319,46 @@ class Launcher:
                 # as a speculative fn: it claims+waits on in-flight speculations,
                 # which inside a worker is a self-claim deadlock (see guards).
                 run_fn = raw_of(run_fn, fallback=tool.fn)
-            try:
-                mark_current(spec)
+            with speculation_execute_scope(tool.name, spec.seq, source) as scope:
+                if scope.span is not None:
+                    spec.otel_span_context = scope.span.get_span_context()
                 try:
-                    call_kwargs = _bind_call(run_fn, args, kwargs)
-                    if getattr(run_fn, "wants_spec", False):
-                        out = run_fn(**call_kwargs, _spec=spec)
-                    else:
-                        out = run_fn(**call_kwargs)
+                    mark_current(spec)
+                    try:
+                        call_kwargs = _bind_call(run_fn, args, kwargs)
+                        if getattr(run_fn, "wants_spec", False):
+                            out = run_fn(**call_kwargs, _spec=spec)
+                        else:
+                            out = run_fn(**call_kwargs)
+                    finally:
+                        clear_current()
+                    # an async tool hands back a coroutine: drive it here so the
+                    # speculation stores the VALUE, not an un-awaited coroutine.
+                    if inspect.isawaitable(out):
+                        out = self.run_awaitable(out)
+                    spec._result = out
+                    if spec.state != "evicted":
+                        spec.state = "ready"
+                except BaseException as e:  # surfaced at claim/force point
+                    spec.error = e
+                    spec.state = "failed" if spec.state != "evicted" else "evicted"
                 finally:
-                    clear_current()
-                # an async tool hands back a coroutine: drive it here so the
-                # speculation stores the VALUE, not an un-awaited coroutine.
-                if inspect.isawaitable(out):
-                    out = self.run_awaitable(out)
-                spec._result = out
-                if spec.state != "evicted":
-                    spec.state = "ready"
-            except BaseException as e:  # surfaced at claim/force point
-                spec.error = e
-                spec.state = "failed" if spec.state != "evicted" else "evicted"
-            finally:
-                spec.resolved_at = time.monotonic()
-                if self.latency_aware and spec.started_at is not None:
-                    # RUN time only: including queue time would inflate the
-                    # EWMA under load and make claim budgets hedge too early.
-                    self.latency.record(
-                        tool.name, (spec.resolved_at - spec.started_at) * 1000
-                    )
+                    spec.resolved_at = time.monotonic()
+                    if self.latency_aware and spec.started_at is not None:
+                        # RUN time only: including queue time would inflate the
+                        # EWMA under load and make claim budgets hedge too early.
+                        self.latency.record(
+                            tool.name, (spec.resolved_at - spec.started_at) * 1000
+                        )
             spec.done.set()
             if spec.state == "ready":
                 self.bus.emit("ready", key=key, seq=spec.seq, spec=spec)
 
         with self._queued_lock:
             self._queued += 1
-        self._pool.submit(run)
+        # Copy the caller's contextvars (including the active OTEL span) so
+        # worker spans are parented to the iteration/action that dispatched them.
+        self._pool.submit(copy_context().run, run)
         return spec
 
     def shutdown(self) -> None:

@@ -27,6 +27,11 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
+from dspy_rlm_hooks.core.tracing import (
+    link_claim_to_execution,
+    record_speculation_evicted,
+    speculation_claim_scope,
+)
 from dspy_rlm_hooks.speculation.guards import current_spec, raw_tool_fn, tag_claim_hook
 from dspy_rlm_hooks.speculation.store import SpecStore, Speculation
 from dspy_rlm_hooks.speculation.tool import (
@@ -131,6 +136,7 @@ def _hedge(
         waited_ms=(time.perf_counter() - t0) * 1000,
     )
     spec.state = "evicted"
+    record_speculation_evicted(tool.name, "claim_hedge")
     if spec.cancel is not None:
         try:
             spec.cancel()
@@ -143,6 +149,9 @@ def _hedge(
 def _evict(spec: Any) -> None:
     """Abandon one speculation: evict and cancel its worker, if any."""
     spec.state = "evicted"
+    key = getattr(spec, "key", None)
+    if key:
+        record_speculation_evicted(key[0], "claim_abandon")
     if spec.cancel is not None:
         try:
             spec.cancel()
@@ -250,29 +259,55 @@ def _claim_or_run(
     """
     key = spec_key(tool, args, kwargs)
     t0 = time.perf_counter()
-    spec = store.claim(key, reuse=tool.deterministic)
-    if spec is not None:
-        if spec is current_spec():
-            # self-claim guard: this hook is being run BY the very worker that
-            # must resolve `spec`; waiting on it would block the pool (and
-            # interpreter shutdown) for the full timeout. Run the raw tool.
-            return raw_tool_fn(tool)(*args, **kwargs)
-        if not spec.done.is_set():
-            budget = _claim_wait_budget(spec, tool, launcher)
-            if budget <= 0:
-                return _hedge(spec, tool, args, kwargs, bus, key, t0)
-            try:
-                result = spec.result(timeout=budget)
-            except TimeoutError:
-                return _race_hedge(spec, tool, args, kwargs, bus, key, t0, launcher)
-            spec.state = "claimed"
+    with speculation_claim_scope(tool.name) as claim_scope:
+        spec = store.claim(key, reuse=tool.deterministic)
+        if spec is not None:
+            link_claim_to_execution(
+                claim_scope, getattr(spec, "otel_span_context", None)
+            )
+            if spec is current_spec():
+                # self-claim guard: this hook is being run BY the very worker that
+                # must resolve `spec`; waiting on it would block the pool (and
+                # interpreter shutdown) for the full timeout. Run the raw tool.
+                claim_scope.set_outcome("self_claim")
+                return raw_tool_fn(tool)(*args, **kwargs)
+            if not spec.done.is_set():
+                budget = _claim_wait_budget(spec, tool, launcher)
+                if budget <= 0:
+                    claim_scope.set_outcome("hedge")
+                    return _hedge(spec, tool, args, kwargs, bus, key, t0)
+                try:
+                    result = spec.result(timeout=budget)
+                except TimeoutError:
+                    claim_scope.set_outcome("race_hedge")
+                    return _race_hedge(spec, tool, args, kwargs, bus, key, t0, launcher)
+                spec.state = "claimed"
+                claim_scope.set_outcome("reuse" if tool.deterministic else "hit_wait")
+                bus.emit(
+                    "claim_hit",
+                    key=key,
+                    seq=spec.seq,
+                    tool=tool.name,
+                    already_ready=False,
+                )
+                bus.emit(
+                    "claim_done",
+                    key=key,
+                    seq=spec.seq,
+                    tool=tool.name,
+                    waited_ms=(time.perf_counter() - t0) * 1000,
+                )
+                return result
+            claim_scope.set_outcome("reuse" if tool.deterministic else "hit_ready")
             bus.emit(
                 "claim_hit",
                 key=key,
                 seq=spec.seq,
                 tool=tool.name,
-                already_ready=False,
+                already_ready=True,
             )
+            result = spec.result(0)
+            spec.state = "claimed"
             bus.emit(
                 "claim_done",
                 key=key,
@@ -281,25 +316,9 @@ def _claim_or_run(
                 waited_ms=(time.perf_counter() - t0) * 1000,
             )
             return result
-        bus.emit(
-            "claim_hit",
-            key=key,
-            seq=spec.seq,
-            tool=tool.name,
-            already_ready=True,
-        )
-        result = spec.result(0)
-        spec.state = "claimed"
-        bus.emit(
-            "claim_done",
-            key=key,
-            seq=spec.seq,
-            tool=tool.name,
-            waited_ms=(time.perf_counter() - t0) * 1000,
-        )
-        return result
-    bus.emit("claim_miss", key=key, tool=tool.name)
-    return tool.fn(*args, **kwargs)
+        claim_scope.set_outcome("miss")
+        bus.emit("claim_miss", key=key, tool=tool.name)
+        return tool.fn(*args, **kwargs)
 
 
 def _is_batched(tool: ToolSpec) -> bool:
