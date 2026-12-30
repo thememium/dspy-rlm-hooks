@@ -16,7 +16,6 @@ from __future__ import annotations
 import asyncio
 import contextvars
 import functools
-import importlib
 import time
 import warnings
 from collections.abc import Callable, Iterator
@@ -28,10 +27,17 @@ from typing import TYPE_CHECKING, Any, Literal
 if TYPE_CHECKING:
     from opentelemetry.trace import Span, SpanContext
 
+
+def _load_otel_modules() -> tuple[Any, Any, Any]:
+    import opentelemetry.context as otel_context
+    import opentelemetry.metrics as otel_metrics
+    import opentelemetry.trace as otel_trace
+
+    return otel_context, otel_metrics, otel_trace
+
+
 try:
-    _otel_context: Any = importlib.import_module("opentelemetry.context")
-    _otel_metrics: Any = importlib.import_module("opentelemetry.metrics")
-    _otel_trace: Any = importlib.import_module("opentelemetry.trace")
+    _otel_context, _otel_metrics, _otel_trace = _load_otel_modules()
     _OTEL_AVAILABLE = True
 except ImportError:  # pragma: no cover - exercised without opentelemetry installed
     _otel_context = None

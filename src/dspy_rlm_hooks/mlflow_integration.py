@@ -1,33 +1,26 @@
-"""Optional one-import MLflow tracing setup.
+"""Optional MLflow tracing setup.
 
 Install the optional extra::
 
     uv add "dspy-rlm-hooks[mlflow]"
 
-Then import this module before running RLM::
+Then call the package-level helper before enabling hooks::
 
-    import dspy_rlm_hooks.mlflow  # configures the shared OTEL provider + MLflow
-    from dspy_rlm_hooks import enable_rlm_hooks
+    from dspy_rlm_hooks import enable_rlm_hooks, mlflow
 
+    mlflow(
+        tracking_uri="http://localhost:5000",
+        experiment="RLM-Optimization",
+    )
     enable_rlm_hooks(rlm, pre_iteration_hook=...)
 
-The import installs an OpenTelemetry ``TracerProvider`` only when the process
+The helper installs an OpenTelemetry ``TracerProvider`` only when the process
 has not configured one, points MLflow at the selected experiment, and enables
-DSPy/MLflow autologging. Configuration is read from these environment variables
-when no explicit arguments are passed:
-
-* ``MLFLOW_TRACKING_URI``
-* ``MLFLOW_EXPERIMENT_NAME`` (default: ``RLM-Optimization``)
-* ``DSPY_RLM_HOOKS_MLFLOW_AUTOCONFIGURE`` (set to ``0``/``false`` to disable
-  import-time setup and call :func:`configure_mlflow_tracing` manually)
-
-Disable MLflow's automatic provider install before importing MLflow, as
-``MLFLOW_USE_DEFAULT_TRACER_PROVIDER=false`` is set automatically here.
+DSPy/MLflow autologging (all three autolog flags default to ``True``).
 """
 
 from __future__ import annotations
 
-import importlib
 import logging
 import os
 from typing import Any
@@ -37,7 +30,23 @@ logger = logging.getLogger(__name__)
 
 def _import_required(module_name: str, extra: str) -> Any:
     try:
-        return importlib.import_module(module_name)
+        if module_name == "opentelemetry.trace":
+            from opentelemetry import trace as otel_trace
+
+            return otel_trace
+        if module_name == "opentelemetry.sdk.trace":
+            import opentelemetry.sdk.trace as sdk_trace
+
+            return sdk_trace
+        if module_name == "mlflow":
+            import mlflow
+
+            return mlflow
+        if module_name == "mlflow.entities.trace_location":
+            import mlflow.entities.trace_location as location_module
+
+            return location_module
+        raise ImportError(f"unsupported optional dependency: {module_name}")
     except ImportError as exc:
         raise ImportError(
             f"{module_name} is required for MLflow tracing. "
@@ -93,7 +102,7 @@ def configure_mlflow_tracing(
     exp = mlflow.set_experiment(experiment_name)
 
     try:
-        location_module = importlib.import_module("mlflow.entities.trace_location")
+        location_module = _import_required("mlflow.entities.trace_location", "mlflow")
         location = location_module.MlflowExperimentLocation(exp.experiment_id)
         mlflow.tracing.set_destination(location)
     except (ImportError, AttributeError) as exc:
@@ -118,12 +127,3 @@ def configure_mlflow_tracing(
             )
 
     return exp
-
-
-def _auto_configure_enabled() -> bool:
-    value = os.environ.get("DSPY_RLM_HOOKS_MLFLOW_AUTOCONFIGURE", "1")
-    return value.strip().lower() not in ("0", "false", "no", "off")
-
-
-if _auto_configure_enabled():
-    configure_mlflow_tracing()
