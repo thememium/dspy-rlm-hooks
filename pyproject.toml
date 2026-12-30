@@ -21,11 +21,7 @@ classifiers = [
   "Programming Language :: Python :: 3.12",
   "Topic :: Software Development :: Libraries :: Python Modules",
 ]
-dependencies = [
-    "anyio>=4.13.0",
-    "dspy>=3.1.0",
-    "pydantic>=2.0.0",
-]
+dependencies = ["anyio>=4.13.0", "dspy>=3.1.0", "pydantic>=2.0.0"]
 license = "MIT"
 license-files = ["LICEN[CS]E*"]
 
@@ -38,9 +34,11 @@ Changelog = "https://github.com/thememium/dspy-rlm-hooks/blob/master/CHANGELOG.m
 
 [project.optional-dependencies]
 predict-rlm = ["predict-rlm>=0.1.0"]
-tracing = [
-    "opentelemetry-api>=1.27.0",
-    "opentelemetry-sdk>=1.27.0",
+tracing = ["opentelemetry-api>=1.27.0", "opentelemetry-sdk>=1.27.0"]
+mlflow = [
+  "mlflow>=2.14.0",
+  "opentelemetry-api>=1.27.0",
+  "opentelemetry-sdk>=1.27.0",
 ]
 
 [build-system]
@@ -86,7 +84,6 @@ allowed-unresolved-imports = ["predict_rlm"]
 fail_under = 100
 
 [tool.poe.tasks]
-dev = "uv run src/dspy_rlm_hooks/__init__.py"
 clean-full = "sh -c 'uv run isort . && uv run ruff check . --fix && uv run ruff format . && uv run deptry . && uv run ty check'"
 clean = "sh -c 'uv run isort . && uv run ruff format .'"
 # xdist `-n auto` pins every core at 100%, which ramps the fans on long runs.
