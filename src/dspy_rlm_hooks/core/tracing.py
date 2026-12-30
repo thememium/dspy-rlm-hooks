@@ -1,6 +1,6 @@
 """Native OpenTelemetry instrumentation for DSPy RLM lifecycle hooks.
 
-OpenTelemetry is optional: install ``dspy-rlm-hooks[tracing]`` (or
+OpenTelemetry is optional: install ``dspy-rlm-hooks[otel]`` (or
 ``opentelemetry-api``) to emit spans and metrics. Without it, or without a
 configured provider, all helpers are no-ops and hooks behave normally.
 Applications own the SDK, exporters, samplers and

@@ -2,7 +2,7 @@
 
 Install the tracing extra::
 
-    uv add "dspy-rlm-hooks[tracing]"
+    uv add "dspy-rlm-hooks[otel]"
 
 Then point traces at any OTLP/HTTP endpoint::
 
@@ -69,7 +69,7 @@ def configure_otel_tracing(
     uses the standard ``OTEL_EXPORTER_OTLP_ENDPOINT`` environment variable.
     An application-provided global provider is preserved. Returns the provider.
     """
-    otel_trace = _import_required("opentelemetry.trace", "tracing")
+    otel_trace = _import_required("opentelemetry.trace", "otel")
 
     if tracer_provider is not None:
         otel_trace.set_tracer_provider(tracer_provider)
@@ -79,10 +79,10 @@ def configure_otel_tracing(
     if not _is_unset_provider(otel_trace, current):
         return current
 
-    sdk_trace = _import_required("opentelemetry.sdk.trace", "tracing")
-    sdk_export = _import_required("opentelemetry.sdk.trace.export", "tracing")
+    sdk_trace = _import_required("opentelemetry.sdk.trace", "otel")
+    sdk_export = _import_required("opentelemetry.sdk.trace.export", "otel")
     exporter_module = _import_required(
-        "opentelemetry.exporter.otlp.proto.http.trace_exporter", "tracing"
+        "opentelemetry.exporter.otlp.proto.http.trace_exporter", "otel"
     )
 
     exporter_kwargs: dict[str, Any] = {}
@@ -95,7 +95,7 @@ def configure_otel_tracing(
     service = service_name or os.environ.get("OTEL_SERVICE_NAME")
     resource = None
     if service:
-        resources = _import_required("opentelemetry.sdk.resources", "tracing")
+        resources = _import_required("opentelemetry.sdk.resources", "otel")
         resource = resources.Resource.create({"service.name": service})
 
     provider = sdk_trace.TracerProvider(resource=resource)

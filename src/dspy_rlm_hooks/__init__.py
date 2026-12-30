@@ -106,7 +106,7 @@ def otel(
 
     Installs a ``TracerProvider`` with an OTLP HTTP exporter only when the
     process does not already have one. Requires the optional tracing extra:
-    ``dspy-rlm-hooks[tracing]``.
+    ``dspy-rlm-hooks[otel]``.
     """
     from dspy_rlm_hooks.otel_integration import configure_otel_tracing
 
