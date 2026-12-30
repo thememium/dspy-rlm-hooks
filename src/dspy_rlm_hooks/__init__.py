@@ -108,7 +108,7 @@ def otel(
     process does not already have one. Requires the optional tracing extra:
     ``dspy-rlm-hooks[otel]``.
     """
-    from dspy_rlm_hooks.otel_integration import configure_otel_tracing
+    from dspy_rlm_hooks.tracing.otel_integration import configure_otel_tracing
 
     return configure_otel_tracing(
         endpoint=endpoint,
@@ -134,7 +134,7 @@ def mlflow(
     existing application tracer provider untouched and returns the MLflow
     experiment.
     """
-    from dspy_rlm_hooks.mlflow_integration import configure_mlflow_tracing
+    from dspy_rlm_hooks.tracing.mlflow_integration import configure_mlflow_tracing
 
     return configure_mlflow_tracing(
         tracking_uri=tracking_uri,
