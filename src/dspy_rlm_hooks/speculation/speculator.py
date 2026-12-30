@@ -136,6 +136,29 @@ class Speculator:
         """Claiming hooks to install in the host REPL's namespace."""
         return self.session.real_hooks()
 
+    def dispatch(
+        self,
+        name: str,
+        args: tuple[Any, ...] = (),
+        kwargs: dict[str, Any] | None = None,
+        *,
+        source: str = "external",
+    ) -> Any:
+        """Speculatively dispatch one already-known tool call.
+
+        Used by hosts (for example ReAct tool-call streaming) that know the
+        concrete call without a shadow interpreter. Returns the
+        :class:`Speculation` future or None when the tool is unknown,
+        non-speculatable, gated off, or the per-turn budget is exhausted.
+        """
+        tool = self.registry.get(name)
+        if tool is None or not tool.speculatable:
+            return None
+        call_kwargs = dict(kwargs or {})
+        if tool.gate_fn is not None and not tool.gate_fn(tuple(args), call_kwargs):
+            return None
+        return self.session.launcher.dispatch(tool, tuple(args), call_kwargs, source)
+
     @contextmanager
     def turn(
         self,

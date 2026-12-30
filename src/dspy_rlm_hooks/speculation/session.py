@@ -416,6 +416,7 @@ class StreamTurn:
     spec_names: frozenset[str] = frozenset()
     _last_tail: str = ""
     _pending: list[Segment] = field(default_factory=list)
+    _dispatch_context: Any = None
 
     @property
     def _hook_names(self) -> set[str] | frozenset[str]:
@@ -431,6 +432,8 @@ class StreamTurn:
             if self.shadow_factory is None:
                 raise RuntimeError("StreamTurn has neither shadow nor factory")
             self.shadow = self.shadow_factory()
+            if self._dispatch_context is not None:
+                self.shadow.set_dispatch_context(self._dispatch_context)
             for seg in self._pending:
                 self.shadow.feed(seg)
             self._pending.clear()
@@ -445,6 +448,9 @@ class StreamTurn:
             self._pending.append(seg)
 
     def feed(self, delta: str) -> None:
+        self._dispatch_context = copy_context()
+        if self.shadow is not None:
+            self.shadow.set_dispatch_context(self._dispatch_context)
         for seg in self.segmenter.feed(delta):
             self._feed_segment(seg)
         if self.peek and "\n" in delta:

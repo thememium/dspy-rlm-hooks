@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import pickle
 import threading
+from contextvars import Context, copy_context
 from types import SimpleNamespace
 from typing import Any
 
@@ -75,6 +76,7 @@ class ShadowRunner:
         self._dep_values: dict[int, dict[str, Any]] = {}  # cont_id -> dep results
         self._send_lock = threading.Lock()  # the pipe is not thread-safe
         self._closed = False
+        self._dispatch_context: Context = copy_context()
         # classified seed — kept so a crashed worker can respawn without
         # re-serializing the host namespace
         self._seed = classify_ns(real_locals)
@@ -84,6 +86,10 @@ class ShadowRunner:
         # reseed avoids re-serializing the whole namespace every turn
         self._last_turn_seed = dict(real_locals)
         self._spawn()
+
+    def set_dispatch_context(self, context: Context) -> None:
+        """Use the turn's active contextvars when dispatching shadow calls."""
+        self._dispatch_context = context
 
     # -- process lifecycle ----------------------------------------------------
     def _spawn(self) -> None:
@@ -323,7 +329,7 @@ class ShadowRunner:
                     _, name, args, kwargs = msg[:4]
                     cont_id = msg[4] if len(msg) > 4 else None
                     self.predicted.append((name, args))
-                    key = self._dispatch(name, args, kwargs)
+                    key = self._dispatch_context.run(self._dispatch, name, args, kwargs)
                     if key is not None:
                         seg_id = (name, canonical_hash(name, args, kwargs))
                         with self._chain_lock:
@@ -331,7 +337,11 @@ class ShadowRunner:
                             if cont_id is not None:
                                 self._cont_keys[cont_id] = key
                 elif kind == "plans":
-                    self._handle_plans(msg[1], msg[2] if len(msg) > 2 else ())
+                    self._dispatch_context.run(
+                        self._handle_plans,
+                        msg[1],
+                        msg[2] if len(msg) > 2 else (),
+                    )
                 elif kind == "executed":
                     self.executed += 1
                 elif kind == "abort":
