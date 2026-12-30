@@ -179,6 +179,31 @@ def test_streaming_claim_fenced_code_via_feed_code(mock_rlm, mock_repl):
     assert real_calls == ["hello"]
 
 
+def test_streaming_feed_code_prefix_waits_for_fence_line(mock_rlm, mock_repl):
+    """Chunked whitespace, partial backticks, and an unfinished fence line wait."""
+    real_calls = []
+
+    def llm_query(prompt):
+        real_calls.append(prompt)
+        return f"r:{prompt}"
+
+    _setup_real(mock_rlm, mock_repl, {"llm_query": llm_query})
+    enable_rlm_speculation(mock_rlm, max_inflight=4)
+
+    _maybe_begin_streaming_turn(mock_rlm, mock_repl, {})
+    turn = mock_rlm._active_stream_turn
+    for chunk in ("  ", "``", "`repl", "\n", "x = llm_query('hello')\n", "```\n"):
+        turn.feed_code(chunk)
+    mock_rlm._streaming_fed_any = True
+
+    mock_rlm._execute_code(mock_repl, "x = llm_query('hello')\n", {})
+
+    kinds = [kind for kind, _ in mock_rlm._speculator.bus.history]
+    assert "dispatch" in kinds
+    assert "claim_hit" in kinds
+    assert real_calls == ["hello"]
+
+
 def test_streaming_top_up_when_no_content(mock_rlm, mock_repl):
     real_calls = []
 
