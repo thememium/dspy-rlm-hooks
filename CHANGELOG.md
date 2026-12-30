@@ -1,5 +1,20 @@
 # Changelog
 
+## Unreleased
+
+### 🚀 Enhancements
+
+- Native OpenTelemetry tracing and metrics replace MLflow hook wrappers.
+  OpenTelemetry is optional via the `tracing` extra; application owns the OTEL
+  SDK and providers. Adds the `TracingConfig` policy. MLflow is no longer
+  detected or imported.
+
+### 💥 Breaking changes
+
+- `enable_rlm_hooks_with_tracing` is a deprecated forwarding alias and no
+  longer raises when MLflow is absent. Configure a shared OTEL provider instead.
+- The `tracing` extra now installs `opentelemetry-sdk`, not MLflow.
+
 ## v0.1.18 (2026-11-22)
 
 [Compare changes](https://github.com/thememium/dspy-rlm-hooks/compare/v0.1.17...v0.1.18)

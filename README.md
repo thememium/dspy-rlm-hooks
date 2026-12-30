@@ -113,18 +113,16 @@ Or with pip:
 pip install dspy-rlm-hooks
 ```
 
-MLflow tracing is optional. Install the extra to record hook spans:
+Native OpenTelemetry instrumentation is optional. The application owns the
+SDK, exporter, sampler, and providers. Without the optional extra or without a
+configured provider, tracing is a no-op and hooks run normally.
+
+Install the optional extra for tracing and local/OTLP export:
 
 ```bash
 uv add "dspy-rlm-hooks[tracing]"
 # or: pip install "dspy-rlm-hooks[tracing]"
 ```
-
-The same `enable_rlm_hooks(...)` call is used either way. The package checks
-MLflow at runtime: if its tracing API is installed, hook inputs and outputs are
-recorded in MLflow spans; otherwise hooks run normally with no MLflow import
-requirement. To combine these spans with DSPy's native traces, configure
-`mlflow.dspy.autolog()` in your application.
 
 ### Basic Usage
 
@@ -261,31 +259,62 @@ async def fetch_context(iteration, variables, history, input_args):
 enable_rlm_hooks(rlm, pre_iteration_hook=fetch_context)
 ```
 
-### MLflow Tracing
+### OpenTelemetry Tracing
 
-No tracing-specific enable function is needed:
+Hooks emit native OpenTelemetry spans and metrics under the instrumentation
+scope `dspy_rlm_hooks`. No tracing-specific enable call is needed; configure a
+provider in your application:
 
 ```python
-import mlflow
-from dspy_rlm_hooks import enable_rlm_hooks
+from opentelemetry import trace
+from opentelemetry.sdk.trace import TracerProvider
+from opentelemetry.sdk.trace.export import BatchSpanProcessor
+from opentelemetry.exporter.otlp.proto.http.trace_exporter import OTLPSpanExporter
 
-mlflow.dspy.autolog()
+provider = TracerProvider()
+provider.add_span_processor(BatchSpanProcessor(OTLPSpanExporter()))
+trace.set_tracer_provider(provider)
+
 enable_rlm_hooks(rlm, pre_iteration_hook=fetch_context)
 ```
 
-When MLflow is available, every configured lifecycle hook gets a stable span
-name, `rlm_hook/<hook_name>`, for every iteration. The iteration number remains
-available in the span inputs. Python source in the trace's `python_code`, `code`,
-`original_code`, and `modified_code` fields is formatted as fenced Python
-Markdown for readable rendering. Every interpreter call also creates an
-`rlm/execute_code` span after action generation and any `pre_execution` hook.
-Its `code` input is the final source that actually ran, including persistent
-Python injected by `pre_iteration`, and its `input_args` include injected
-variables. With DSPy autologging enabled, these spans nest under DSPy's active
-trace. Without MLflow, the same `enable_rlm_hooks`
-call continues to run as regular untraced hooks. The older
-`enable_rlm_hooks_with_tracing` function remains available for callers that
-explicitly want an `ImportError` when MLflow is missing.
+Spans: `rlm.iteration` (one per complete iteration), `rlm.hook.pre_iteration`,
+`rlm.hook.pre_execution`, `rlm.hook.post_execution`,
+`rlm.hook.post_iteration`, `rlm.execute_code` (local interpreter fallback),
+`rlm.speculation.execute`, and `rlm.speculation.claim`. Metrics use `rlm.*`
+names documented in the plan (iteration, hook, and speculation counters and
+histograms).
+
+Capture is metadata-only by default: code, variables, history, arguments, and
+prompts are not recorded. Opt in per instance with bounded, sanitized capture:
+
+```python
+from dspy_rlm_hooks import TracingConfig
+
+enable_rlm_hooks(
+    rlm,
+    pre_iteration_hook=fetch_context,
+    tracing=TracingConfig(
+        enabled=True,
+        capture_code=False,
+        capture_inputs=False,
+        capture_outputs=False,
+        interpreter_spans="auto",  # "auto" | "local" | "external"
+    ),
+)
+```
+
+If DSPy interpreter callbacks already own interpreter spans, set
+`interpreter_spans="external"` or wrap execution in
+`dspy_rlm_hooks.core.external_interpreter_spans()`. The library never
+installs, replaces, flushes, or shuts down global OTEL providers.
+
+**Migration from MLflow auto-detection:** MLflow is no longer imported or
+detected at runtime. `enable_rlm_hooks_with_tracing` remains as a deprecated
+forwarding alias and does not raise when MLflow is absent. Applications that
+want MLflow traces should configure a shared OTEL `TracerProvider` in their own
+code (see MLflow's OpenTelemetry integration docs) rather than relying on this
+library to configure it.
 
 ### Disabling Hooks
 
