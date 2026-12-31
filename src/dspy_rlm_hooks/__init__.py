@@ -127,12 +127,14 @@ def mlflow(
     log_compiles: bool = True,
     log_evals: bool = True,
     log_traces_from_compile: bool = True,
+    quiet: bool = True,
 ) -> Any:
     """Configure MLflow tracing on the shared global OpenTelemetry provider.
 
     Requires the optional MLflow extra: ``dspy-rlm-hooks[mlflow]``. Leaves an
     existing application tracer provider untouched and returns the MLflow
-    experiment.
+    experiment. ``quiet`` (default ``True``) sets the ``mlflow`` logger level to
+    ``ERROR`` so MLflow's INFO and WARNING messages are hidden.
     """
     from dspy_rlm_hooks.tracing.mlflow_integration import configure_mlflow_tracing
 
@@ -144,6 +146,7 @@ def mlflow(
         log_compiles=log_compiles,
         log_evals=log_evals,
         log_traces_from_compile=log_traces_from_compile,
+        quiet=quiet,
     )
 
 

@@ -221,16 +221,21 @@ def sanitize_value(value: Any) -> Any:
 class TraceScope:
     """Handle yielded by scope context managers; safe when tracing is disabled."""
 
-    __slots__ = ("span", "config", "start", "_termination", "_outcome")
+    __slots__ = ("span", "config", "start", "_termination", "_outcome", "_prefix")
 
     def __init__(
-        self, span: Span | None, config: OtelConfig, start: float | None = None
+        self,
+        span: Span | None,
+        config: OtelConfig,
+        start: float | None = None,
+        prefix: str = "rlm",
     ) -> None:
         self.span = span
         self.config = config
         self.start = start
         self._termination: str | None = None
         self._outcome: str = "ok"
+        self._prefix = prefix
 
     def set_attribute(self, key: str, value: Any) -> None:
         if self.span is not None and value is not None:
@@ -238,11 +243,11 @@ class TraceScope:
 
     def set_termination(self, reason: str) -> None:
         self._termination = reason
-        self.set_attribute("rlm.termination.reason", reason)
+        self.set_attribute(f"{self._prefix}.termination.reason", reason)
 
     def set_outcome(self, outcome: str) -> None:
         self._outcome = outcome
-        self.set_attribute("rlm.outcome", outcome)
+        self.set_attribute(f"{self._prefix}.outcome", outcome)
 
 
 class _NoopScope(TraceScope):
@@ -257,13 +262,15 @@ def _start_scope(
     name: str,
     attributes: dict[str, Any],
     config: OtelConfig,
+    *,
+    prefix: str = "rlm",
 ) -> tuple[TraceScope, Any]:
     if not config.enabled or not _OTEL_AVAILABLE:
         return _NoopScope(), None
     assert _otel_context is not None and _otel_trace is not None
     span = _tracer().start_span(name, attributes=_duration_attrs(attributes))
     token = _otel_context.attach(_otel_trace.set_span_in_context(span))
-    return TraceScope(span, config, time.perf_counter()), token
+    return TraceScope(span, config, time.perf_counter(), prefix=prefix), token
 
 
 def _finish_scope(
@@ -535,6 +542,7 @@ def speculation_execute_scope(
             "speculation.source": source,
         },
         DEFAULT_TRACING_CONFIG,
+        prefix="speculation",
     )
     attrs = {"tool.name": tool_name, "source": source}
     if scope.span is not None:
@@ -569,6 +577,7 @@ def speculation_claim_scope(tool_name: str) -> Iterator[TraceScope]:
         "speculation.claim",
         {"speculation.tool": tool_name},
         DEFAULT_TRACING_CONFIG,
+        prefix="speculation",
     )
     error: BaseException | None = None
     try:

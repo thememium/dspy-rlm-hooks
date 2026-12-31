@@ -159,7 +159,7 @@ def _evict(spec: Any) -> None:
             pass
 
 
-def _race_hedge(
+def _wait_for_running_spec(
     spec: Speculation,
     tool: ToolSpec,
     args: tuple,
@@ -169,36 +169,23 @@ def _race_hedge(
     t0: float,
     launcher: Any = None,
 ) -> Any:
-    """The wait budget expired on a RUNNING speculation. Do NOT abandon it:
-    dispatch one duplicate under the same pool's concurrency limit and take
-    whichever resolves first. A request that would have finished just after
-    the budget costs only the overlap, not a full second model call.
+    """Wait for a RUNNING speculation past its claim budget.
 
-    Racing is impossible without a launcher (or when the budget denies the
-    duplicate) — fall back to the classic hedge and run the real tool.
+    The speculation is already executing, so dispatching a duplicate would
+    only add work (and latency for shared resources). Wait for it instead,
+    bounded by the claim ceiling; if it never resolves, evict it and run the
+    real tool as a fallback.
     """
     bus.emit(
-        "claim_hedge",
+        "claim_extend",
         key=key,
         tool=tool.name,
         waited_ms=(time.perf_counter() - t0) * 1000,
     )
-    dup: Speculation | None = None
-    if launcher is not None:
-        try:
-            dup = launcher.dispatch(tool, args, kwargs, "hedge")
-        except Exception:
-            dup = None
-    if dup is None or dup is spec:
-        _evict(spec)
-        bus.emit("claim_miss", key=key, tool=tool.name)
-        return tool.fn(*args, **kwargs)
     deadline = time.monotonic() + _MAX_CLAIM_WAIT_S
     while time.monotonic() < deadline:
-        # the original finishing late is a WIN: no duplicate execution wasted
         if spec.done.is_set():
             if spec.state != "evicted" and spec.error is None:
-                _evict(dup)
                 result = spec.result(0)
                 spec.state = "claimed"
                 bus.emit(
@@ -209,35 +196,13 @@ def _race_hedge(
                     waited_ms=(time.perf_counter() - t0) * 1000,
                 )
                 return result
-            break  # original failed/evicted mid-race: fall through to dup
-        if dup.done.is_set():
-            if dup.error is None and dup.state != "evicted":
-                _evict(spec)
-                result = dup.result(0)
-                dup.state = "claimed"
-                bus.emit(
-                    "claim_done",
-                    key=key,
-                    seq=dup.seq,
-                    tool=tool.name,
-                    waited_ms=(time.perf_counter() - t0) * 1000,
-                )
-                return result
-            break  # duplicate failed: keep waiting on the original below
+            break  # failed/evicted: fall back to the real tool
         time.sleep(0.002)
     if spec.done.is_set() and spec.state != "evicted" and spec.error is None:
-        _evict(dup)
         result = spec.result(0)
         spec.state = "claimed"
         return result
-    if dup.done.is_set() and dup.error is None and dup.state != "evicted":
-        _evict(spec)
-        result = dup.result(0)
-        dup.state = "claimed"
-        return result
-    # neither resolved within the ceiling: run the real tool
     _evict(spec)
-    _evict(dup)
     bus.emit("claim_miss", key=key, tool=tool.name)
     return tool.fn(*args, **kwargs)
 
@@ -279,8 +244,10 @@ def _claim_or_run(
                 try:
                     result = spec.result(timeout=budget)
                 except TimeoutError:
-                    claim_scope.set_outcome("race_hedge")
-                    return _race_hedge(spec, tool, args, kwargs, bus, key, t0, launcher)
+                    claim_scope.set_outcome("wait")
+                    return _wait_for_running_spec(
+                        spec, tool, args, kwargs, bus, key, t0, launcher
+                    )
                 spec.state = "claimed"
                 claim_scope.set_outcome("reuse" if tool.deterministic else "hit_wait")
                 bus.emit(
@@ -566,48 +533,15 @@ def _async_real_hook(tool: ToolSpec, reg, store: SpecStore, bus, launcher=None):
         try:
             result = await _await_spec(spec, budget)
         except (TimeoutError, asyncio.TimeoutError):
-            # race a duplicate instead of rerunning: see _race_hedge
-            dup = None
-            if launcher is not None:
-                try:
-                    dup = launcher.dispatch(_tool, tuple(args), dict(kwargs), "hedge")
-                except Exception:
-                    dup = None
-            if dup is None or dup is spec:
-                spec.state = "evicted"
-                bus.emit("claim_miss", key=key, tool=_tool.name)
-                return await _tool.fn(*args, **kwargs)  # hedge after the budget
-            deadline = time.monotonic() + _MAX_CLAIM_WAIT_S
-            while time.monotonic() < deadline:
-                if spec.done.is_set():
-                    if spec.state != "evicted" and spec.error is None:
-                        _evict(dup)
-                        result = spec.result(0)
-                        spec.state = "claimed"
-                        return result
-                    break
-                if dup.done.is_set():
-                    if dup.error is None and dup.state != "evicted":
-                        _evict(spec)
-                        result = dup.result(0)
-                        dup.state = "claimed"
-                        return result
-                    break
-                await asyncio.sleep(0.002)
-            if spec.done.is_set() and spec.state != "evicted" and spec.error is None:
-                _evict(dup)
-                result = spec.result(0)
-                spec.state = "claimed"
-                return result
-            if dup.done.is_set() and dup.error is None and dup.state != "evicted":
+            # The speculation is already executing; wait for it rather than
+            # dispatching a duplicate. Only fall back to the real tool if it
+            # never resolves within the ceiling.
+            try:
+                result = await _await_spec(spec, _MAX_CLAIM_WAIT_S)
+            except (TimeoutError, asyncio.TimeoutError):
                 _evict(spec)
-                result = dup.result(0)
-                dup.state = "claimed"
-                return result
-            _evict(spec)
-            _evict(dup)
-            bus.emit("claim_miss", key=key, tool=_tool.name)
-            return await _tool.fn(*args, **kwargs)
+                bus.emit("claim_miss", key=key, tool=_tool.name)
+                return await _tool.fn(*args, **kwargs)
         spec.state = "claimed"
         return result
 

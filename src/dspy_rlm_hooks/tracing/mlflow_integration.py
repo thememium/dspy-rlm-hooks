@@ -27,6 +27,16 @@ from typing import Any
 
 logger = logging.getLogger(__name__)
 
+_QUIET_MLFLOW_LOGGERS = (
+    "mlflow",
+    "mlflow.tracing.export.async_export_queue",
+)
+
+
+def _quiet_mlflow_logging() -> None:
+    for name in _QUIET_MLFLOW_LOGGERS:
+        logging.getLogger(name).setLevel(logging.ERROR)
+
 
 def _import_required(module_name: str, extra: str) -> Any:
     try:
@@ -78,13 +88,19 @@ def configure_mlflow_tracing(
     log_compiles: bool = True,
     log_evals: bool = True,
     log_traces_from_compile: bool = True,
+    quiet: bool = True,
 ) -> Any:
     """Configure MLflow tracing around the shared global OTEL provider.
 
     Idempotent for the provider: an already configured application provider is
     left untouched. Returns the MLflow experiment object (or ``None`` when the
-    installed MLflow version does not expose experiments).
+    installed MLflow version does not expose experiments). When ``quiet`` is
+    true, the ``mlflow`` logger is raised to ``ERROR`` to hide MLflow's INFO
+    and WARNING messages.
     """
+    if quiet:
+        _quiet_mlflow_logging()
+
     os.environ.setdefault("MLFLOW_USE_DEFAULT_TRACER_PROVIDER", "false")
 
     otel_trace = _import_required("opentelemetry.trace", "mlflow")
@@ -125,5 +141,9 @@ def configure_mlflow_tracing(
                 "version; install mlflow with DSPy support. (%s)",
                 exc,
             )
+
+    if quiet:
+        # MLflow import/autolog may reconfigure its loggers; reapply last.
+        _quiet_mlflow_logging()
 
     return exp
