@@ -327,6 +327,7 @@ def test_speculation_spans_parent_link_and_metrics(otel_env):
         assert claim[0].links
         assert claim[0].links[0].context.span_id == worker.context.span_id
         assert claim[0].links[0].context.trace_id == worker.context.trace_id
+        assert claim[0].attributes["speculation.outcome"] == "hit_ready"
     finally:
         launcher.shutdown()
 

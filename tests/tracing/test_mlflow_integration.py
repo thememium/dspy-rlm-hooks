@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import os
 import subprocess
 import sys
@@ -69,6 +70,51 @@ def test_configure_sets_provider_tracking_destination_and_autolog(monkeypatch):
         log_traces_from_compile=True,
     )
     assert os.environ["MLFLOW_USE_DEFAULT_TRACER_PROVIDER"] == "false"
+
+
+def test_configure_quiets_mlflow_logger_by_default(monkeypatch):
+    _install_fake_mlflow(monkeypatch)
+    monkeypatch.setattr(integration, "_ensure_tracer_provider", lambda *a: None)
+    mlflow_logger = logging.getLogger("mlflow")
+    async_logger = logging.getLogger("mlflow.tracing.export.async_export_queue")
+    previous = mlflow_logger.level
+    previous_async = async_logger.level
+    mlflow_logger.setLevel(logging.WARNING)
+    async_logger.setLevel(logging.INFO)
+    try:
+        integration.configure_mlflow_tracing()
+        assert mlflow_logger.level == logging.ERROR
+        assert async_logger.level == logging.ERROR
+    finally:
+        mlflow_logger.setLevel(previous)
+        async_logger.setLevel(previous_async)
+
+
+def test_configure_quiet_false_leaves_mlflow_logger_level(monkeypatch):
+    _install_fake_mlflow(monkeypatch)
+    monkeypatch.setattr(integration, "_ensure_tracer_provider", lambda *a: None)
+    mlflow_logger = logging.getLogger("mlflow")
+    previous = mlflow_logger.level
+    mlflow_logger.setLevel(logging.WARNING)
+    try:
+        integration.configure_mlflow_tracing(quiet=False)
+        assert mlflow_logger.level == logging.WARNING
+    finally:
+        mlflow_logger.setLevel(previous)
+
+
+def test_public_mlflow_helper_forwards_quiet(monkeypatch):
+    calls = []
+    monkeypatch.setattr(
+        integration,
+        "configure_mlflow_tracing",
+        lambda **kwargs: calls.append(kwargs) or "experiment",
+    )
+
+    result = configure_mlflow(quiet=False)
+
+    assert result == "experiment"
+    assert calls[0]["quiet"] is False
 
 
 def test_configure_skips_autolog_when_disabled(monkeypatch):

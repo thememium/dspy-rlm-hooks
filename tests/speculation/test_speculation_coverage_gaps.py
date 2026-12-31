@@ -16,7 +16,11 @@ import pytest
 import dspy_rlm_hooks.speculation.hooks as _hooks
 import dspy_rlm_hooks.speculation.integration as SI
 from dspy_rlm_hooks.speculation.guards import fully_raw
-from dspy_rlm_hooks.speculation.hooks import _claim_wait_budget, _evict, _race_hedge
+from dspy_rlm_hooks.speculation.hooks import (
+    _claim_wait_budget,
+    _evict,
+    _wait_for_running_spec,
+)
 from dspy_rlm_hooks.speculation.integration import _live_state_seed, _sync_registry_fns
 from dspy_rlm_hooks.speculation.session import EventBus, Launcher, ToolRegistry
 from dspy_rlm_hooks.speculation.shadow import Segment, ShadowRunner
@@ -66,19 +70,6 @@ def _fake_spec(
     return spec
 
 
-class _FakeLauncher:
-    """Duck-typed launcher: returns a pre-built dup or raises on dispatch."""
-
-    def __init__(self, dup: Speculation | None = None, raises: bool = False):
-        self.dup = dup
-        self.raises = raises
-
-    def dispatch(self, tool, args, kwargs, source):
-        if self.raises:
-            raise RuntimeError("dispatch exploded")
-        return self.dup
-
-
 # -- _evict --------------------------------------------------------------------
 
 
@@ -99,212 +90,53 @@ def test_evict_cancels_and_swallows_cancel_errors():
     assert spec2.state == "evicted"
 
 
-# -- _race_hedge: racing unavailable -------------------------------------------
+# -- _wait_for_running_spec ---------------------------------------------------
 
 
-def test_race_hedge_without_launcher_runs_real_tool():
+def test_wait_for_running_spec_resolves_without_duplicate():
     tool = _tool()
-    spec = _fake_spec()
-    out = _race_hedge(spec, tool, ("p",), {}, _BUS, spec.key, time.perf_counter())
-    assert out == "real"
-    assert spec.state == "evicted"
+    spec = _fake_spec(done=False, state="running")
 
-
-def test_race_hedge_with_failing_dispatch_runs_real_tool():
-    tool = _tool()
-    spec = _fake_spec()
-    out = _race_hedge(
-        spec,
-        tool,
-        ("p",),
-        {},
-        _BUS,
-        spec.key,
-        time.perf_counter(),
-        _FakeLauncher(raises=True),
-    )
-    assert out == "real"
-    assert spec.state == "evicted"
-
-
-# -- _race_hedge: in-loop winners -----------------------------------------------
-
-
-def test_race_hedge_original_wins_in_loop():
-    tool = _tool()
-    spec = _fake_spec(done=True, value="original")
-    dup = _fake_spec(done=False)
-    out = _race_hedge(
-        spec,
-        tool,
-        ("p",),
-        {},
-        _BUS,
-        spec.key,
-        time.perf_counter(),
-        _FakeLauncher(dup=dup),
-    )
-    assert out == "original"
-    assert spec.state == "claimed" and dup.state == "evicted"
-
-
-def test_race_hedge_duplicate_wins_in_loop():
-    tool = _tool()
-    spec = _fake_spec(done=False)
-    dup = _fake_spec(done=True, value="duplicate")
-    out = _race_hedge(
-        spec,
-        tool,
-        ("p",),
-        {},
-        _BUS,
-        spec.key,
-        time.perf_counter(),
-        _FakeLauncher(dup=dup),
-    )
-    assert out == "duplicate"
-    assert dup.state == "claimed" and spec.state == "evicted"
-
-
-def test_race_hedge_original_evicted_falls_to_duplicate_failure():
-    # Given the original completes as evicted and the duplicate fails.
-    tool = _tool()
-    spec = _fake_spec(done=True, state="evicted")
-    dup = _fake_spec(done=True, error=RuntimeError("dup failed"))
-    out = _race_hedge(
-        spec,
-        tool,
-        ("p",),
-        {},
-        _BUS,
-        spec.key,
-        time.perf_counter(),
-        _FakeLauncher(dup=dup),
-    )
-    # Then the real tool runs.
-    assert out == "real"
-    assert spec.state == "evicted" and dup.state == "evicted"
-
-
-def test_race_hedge_sleeps_until_original_resolves():
-    # Given the duplicate never resolves and the original lands mid-race.
-    tool = _tool()
-    spec = _fake_spec(done=False)
-    dup = _fake_spec(done=False)
-
-    def resolve_original():
+    def resolve():
         spec._result = "late"
         spec.done.set()
 
-    t = threading.Timer(0.05, resolve_original)
+    t = threading.Timer(0.05, resolve)
     t.start()
     try:
-        out = _race_hedge(
-            spec,
-            tool,
-            ("p",),
-            {},
-            _BUS,
-            spec.key,
-            time.perf_counter(),
-            _FakeLauncher(dup=dup),
+        out = _wait_for_running_spec(
+            spec, tool, ("p",), {}, _BUS, spec.key, time.perf_counter()
         )
     finally:
         t.cancel()
-    # Then the late original wins without a duplicate execution.
     assert out == "late"
-    assert spec.state == "claimed" and dup.state == "evicted"
+    assert spec.state == "claimed"
 
 
-def test_race_hedge_duplicate_failed_keeps_waiting_then_real_tool():
-    # Given the duplicate fails while the original never resolves.
+def test_wait_for_running_spec_failed_falls_back_to_real_tool():
     tool = _tool()
-    spec = _fake_spec(done=False)
-    dup = _fake_spec(done=True, error=RuntimeError("dup failed"))
-    out = _race_hedge(
-        spec,
-        tool,
-        ("p",),
-        {},
-        _BUS,
-        spec.key,
-        time.perf_counter(),
-        _FakeLauncher(dup=dup),
+    spec = _fake_spec(done=True, state="failed", error=RuntimeError("boom"))
+    out = _wait_for_running_spec(
+        spec, tool, ("p",), {}, _BUS, spec.key, time.perf_counter()
     )
     assert out == "real"
+    assert spec.state == "evicted"
 
 
-# -- _race_hedge: post-loop branches (deadline already expired) -----------------
+def test_wait_for_running_spec_timeout_falls_back_to_real_tool(monkeypatch):
+    def expire():
+        clock["v"] += 100
+        return clock["v"]
 
-
-def _expire_deadline(monkeypatch):
-    """Every monotonic() call advances 100s: the race deadline (now + 30s) is
-    always already expired at the first `while` check, skipping the poll loop.
-    The large per-call jump also makes asyncio.wait_for(10) unreliable, so the
-    async tests await the hook directly."""
-    state = {"v": time.monotonic()}
-
-    def fake():
-        out = state["v"]
-        state["v"] += 100
-        return out
-
-    monkeypatch.setattr(time, "monotonic", fake)
-
-
-def test_race_hedge_post_loop_original_win(monkeypatch):
-    _expire_deadline(monkeypatch)
+    clock = {"v": time.monotonic()}
+    monkeypatch.setattr(time, "monotonic", expire)
     tool = _tool()
-    spec = _fake_spec(done=True, value="original")
-    dup = _fake_spec(done=False)
-    out = _race_hedge(
-        spec,
-        tool,
-        ("p",),
-        {},
-        _BUS,
-        spec.key,
-        time.perf_counter(),
-        _FakeLauncher(dup=dup),
-    )
-    assert out == "original" and spec.state == "claimed"
-
-
-def test_race_hedge_post_loop_duplicate_win(monkeypatch):
-    _expire_deadline(monkeypatch)
-    tool = _tool()
-    spec = _fake_spec(done=False)
-    dup = _fake_spec(done=True, value="duplicate")
-    out = _race_hedge(
-        spec,
-        tool,
-        ("p",),
-        {},
-        _BUS,
-        spec.key,
-        time.perf_counter(),
-        _FakeLauncher(dup=dup),
-    )
-    assert out == "duplicate" and dup.state == "claimed"
-
-
-def test_race_hedge_post_loop_neither_resolves_runs_real_tool(monkeypatch):
-    _expire_deadline(monkeypatch)
-    tool = _tool()
-    spec = _fake_spec(done=False)
-    dup = _fake_spec(done=False)
-    out = _race_hedge(
-        spec,
-        tool,
-        ("p",),
-        {},
-        _BUS,
-        spec.key,
-        time.perf_counter(),
-        _FakeLauncher(dup=dup),
+    spec = _fake_spec(done=False, state="running")
+    out = _wait_for_running_spec(
+        spec, tool, ("p",), {}, _BUS, spec.key, time.perf_counter()
     )
     assert out == "real"
-    assert spec.state == "evicted" and dup.state == "evicted"
+    assert spec.state == "evicted"
 
 
 # -- async race paths -----------------------------------------------------------
@@ -352,117 +184,33 @@ class _AsyncRaceHarness:
 
 
 @pytest.mark.asyncio()
-async def test_async_race_dispatch_failing_runs_real_tool():
+async def test_async_claim_waits_for_running_spec_without_duplicate():
     h = _AsyncRaceHarness()
     spec = h.plant()
-    with patch.object(h.launcher, "dispatch", side_effect=RuntimeError("boom")):
-        out = await asyncio.wait_for(h.hooks["llm_query"]("q"), timeout=10)
-    assert out == "real:q"
-    assert spec.state == "evicted"
 
-
-@pytest.mark.asyncio()
-async def test_async_race_duplicate_wins_in_loop():
-    h = _AsyncRaceHarness()
-    spec = h.plant()
-    dup = _fake_spec(done=True, value="duplicate")
-    with patch.object(h.launcher, "dispatch", return_value=dup):
-        out = await asyncio.wait_for(h.hooks["llm_query"]("q"), timeout=10)
-    assert out == "duplicate"
-    assert dup.state == "claimed" and spec.state == "evicted"
-
-
-@pytest.mark.asyncio()
-async def test_async_race_original_evicted_breaks_to_real_tool():
-    h = _AsyncRaceHarness()
-    spec = h.plant()  # claimable; completes as EVICTED mid-race below
-    dup = _fake_spec(done=False)
-
-    def complete_as_evicted():
-        spec.state = "evicted"
+    def resolve():
+        spec._result = "late"
         spec.done.set()
 
-    asyncio.get_running_loop().call_later(0.05, complete_as_evicted)
-
-    async def timeout_immediately(s, timeout=600.0):
-        raise asyncio.TimeoutError()
-
-    with (
-        patch.object(_hooks, "_await_spec", timeout_immediately),
-        patch.object(h.launcher, "dispatch", return_value=dup),
-    ):
-        out = await asyncio.wait_for(h.hooks["llm_query"]("q"), timeout=10)
-    assert out == "real:q"
-    assert dup.state == "evicted"
+    asyncio.get_running_loop().call_later(0.05, resolve)
+    with patch.object(h.launcher, "dispatch", side_effect=AssertionError("duplicate")):
+        out = await asyncio.wait_for(h.hooks["llm_query"]("q"), timeout=5)
+    assert out == "late"
+    assert spec.state == "claimed"
 
 
 @pytest.mark.asyncio()
-async def test_async_race_duplicate_fails_breaks_to_real_tool():
-    h = _AsyncRaceHarness()
-    h.plant()
-    dup = _fake_spec(done=True, error=RuntimeError("dup failed"))
-    with patch.object(h.launcher, "dispatch", return_value=dup):
-        out = await asyncio.wait_for(h.hooks["llm_query"]("q"), timeout=10)
-    assert out == "real:q"
-    assert dup.state == "evicted"
-
-
-async def test_async_race_post_loop_original_win(
-    monkeypatch,
-):
-    h = _AsyncRaceHarness()
-    spec = h.plant(done=True, state="ready")
-    spec._result = "planted"
-    dup = _fake_spec(done=False)
-    _expire_deadline(monkeypatch)
-
-    async def timeout_immediately(s, timeout=600.0):
-        raise asyncio.TimeoutError()
-
-    with (
-        patch.object(_hooks, "_await_spec", timeout_immediately),
-        patch.object(h.launcher, "dispatch", return_value=dup),
-    ):
-        out = await h.hooks["llm_query"]("q")
-    assert out == "planted" and spec.state == "claimed" and dup.state == "evicted"
-
-
-@pytest.mark.asyncio()
-async def test_async_race_post_loop_original_win_async(monkeypatch):
-    h = _AsyncRaceHarness()
-    spec = h.plant(done=True, state="ready")
-    spec._result = "planted"
-    dup = _fake_spec(done=False)
-    _expire_deadline(monkeypatch)
-
-    async def timeout_immediately(s, timeout=600.0):
-        raise asyncio.TimeoutError()
-
-    with (
-        patch.object(_hooks, "_await_spec", timeout_immediately),
-        patch.object(h.launcher, "dispatch", return_value=dup),
-    ):
-        out = await h.hooks["llm_query"]("q")
-    assert out == "planted" and spec.state == "claimed" and dup.state == "evicted"
-
-
-async def test_async_race_post_loop_duplicate_win(
-    monkeypatch,
-):
+async def test_async_claim_timeout_falls_back_to_real_tool():
     h = _AsyncRaceHarness()
     spec = h.plant()
-    dup = _fake_spec(done=True, value="duplicate")
-    _expire_deadline(monkeypatch)
 
     async def timeout_immediately(s, timeout=600.0):
         raise asyncio.TimeoutError()
 
-    with (
-        patch.object(_hooks, "_await_spec", timeout_immediately),
-        patch.object(h.launcher, "dispatch", return_value=dup),
-    ):
-        out = await h.hooks["llm_query"]("q")
-    assert out == "duplicate" and dup.state == "claimed" and spec.state == "evicted"
+    with patch.object(_hooks, "_await_spec", timeout_immediately):
+        out = await asyncio.wait_for(h.hooks["llm_query"]("q"), timeout=5)
+    assert out == "real:q"
+    assert spec.state == "evicted"
 
 
 # -- claim budget plumbing touched indirectly above ------------------------------

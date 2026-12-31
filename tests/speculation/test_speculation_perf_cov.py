@@ -619,7 +619,7 @@ def test_hedge_marks_evicted_and_runs_real_tool():
     assert "claim_hedge" in kinds and "claim_miss" in kinds
 
 
-def test_claim_or_run_hedges_after_budget_timeout():
+def test_claim_or_run_waits_after_budget_timeout():
     bus = EventBus()
     store = SpecStore()
     launcher = Launcher(store, bus, latency_aware=True)
@@ -642,8 +642,9 @@ def test_claim_or_run_hedges_after_budget_timeout():
         latency_hint_ms=1000.0,
     )
     out = _claim_or_run(tool_real, ("p",), {}, store, bus, launcher)
-    assert out == "real"
-    assert spec.state == "evicted"
+    assert out == "slow"
+    assert spec.state == "claimed"
+    assert real_calls == []
 
 
 def test_claim_or_run_hedges_pending_queued_spec_immediately():
