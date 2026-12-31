@@ -319,10 +319,10 @@ def test_speculation_spans_parent_link_and_metrics(otel_env):
         assert hooks["lookup"](3) == 6
 
         spans = _spans(otel_env)
-        worker = [s for s in spans if s.name == "rlm.speculation.execute"][0]
+        worker = [s for s in spans if s.name == "speculation.execute"][0]
         parent = [s for s in spans if s.name == "test.parent"][0]
         assert worker.parent.span_id == parent.context.span_id
-        claim = [s for s in spans if s.name == "rlm.speculation.claim"]
+        claim = [s for s in spans if s.name == "speculation.claim"]
         assert claim
         assert claim[0].links
         assert claim[0].links[0].context.span_id == worker.context.span_id
@@ -334,7 +334,7 @@ def test_speculation_spans_parent_link_and_metrics(otel_env):
     for rm in reader.get_metrics_data().resource_metrics:
         for sm in rm.scope_metrics:
             for metric in sm.metrics:
-                if metric.name == "rlm.speculation.executed":
+                if metric.name == "speculation.executed":
                     evicted += 1
     assert evicted == 1
 
@@ -535,8 +535,8 @@ def test_speculation_execute_scope_records_failure_and_cancellation(otel_env):
             raise asyncio.CancelledError()
 
     statuses = [
-        span.attributes["rlm.speculation.status"]
-        for span in _by_name(otel_env, "rlm.speculation.execute")
+        span.attributes["speculation.status"]
+        for span in _by_name(otel_env, "speculation.execute")
     ]
     assert statuses == ["failed", "cancelled"]
 

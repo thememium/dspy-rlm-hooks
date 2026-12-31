@@ -16,7 +16,7 @@
   exporter and provider in one call for any OpenTelemetry backend.
 - Speculative execution spans inherit the active turn's OpenTelemetry context:
   shadow dispatches run under the context captured when the turn feeds, so
-  `rlm.speculation.execute` parents to the active iteration/ambient span instead
+  `speculation.execute` parents to the active iteration/ambient span instead
   of starting a detached trace root; claim spans still link to execution spans.
 
 - `Speculator.dispatch(name, args, kwargs, source=...)` exposes direct

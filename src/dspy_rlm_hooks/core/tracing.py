@@ -128,35 +128,35 @@ def _instruments() -> dict[str, Any]:
             "rlm.hook.duration", unit="s", description="Lifecycle hook duration"
         ),
         "speculation.dispatched": meter.create_counter(
-            "rlm.speculation.dispatched", unit="1", description="Accepted dispatches"
+            "speculation.dispatched", unit="1", description="Accepted dispatches"
         ),
         "speculation.executed": meter.create_counter(
-            "rlm.speculation.executed", unit="1", description="Started workers"
+            "speculation.executed", unit="1", description="Started workers"
         ),
         "speculation.claimed": meter.create_counter(
-            "rlm.speculation.claimed", unit="1", description="Claim outcomes"
+            "speculation.claimed", unit="1", description="Claim outcomes"
         ),
         "speculation.evicted": meter.create_counter(
-            "rlm.speculation.evicted", unit="1", description="Evictions"
+            "speculation.evicted", unit="1", description="Evictions"
         ),
         "speculation.failed": meter.create_counter(
-            "rlm.speculation.failed", unit="1", description="Worker failures"
+            "speculation.failed", unit="1", description="Worker failures"
         ),
         "speculation.active": meter.create_up_down_counter(
-            "rlm.speculation.active", unit="1", description="In-flight workers"
+            "speculation.active", unit="1", description="In-flight workers"
         ),
         "speculation.queue.duration": meter.create_histogram(
-            "rlm.speculation.queue.duration",
+            "speculation.queue.duration",
             unit="s",
             description="Dispatch to worker start",
         ),
         "speculation.execution.duration": meter.create_histogram(
-            "rlm.speculation.execution.duration",
+            "speculation.execution.duration",
             unit="s",
             description="Worker execution wall time",
         ),
         "speculation.claim.wait.duration": meter.create_histogram(
-            "rlm.speculation.claim.wait.duration",
+            "speculation.claim.wait.duration",
             unit="s",
             description="Interpreter wait on speculation",
         ),
@@ -528,11 +528,11 @@ def speculation_execute_scope(
 ) -> Iterator[TraceScope]:
     """Span/metrics for an actual worker execution."""
     scope, token = _start_scope(
-        "rlm.speculation.execute",
+        "speculation.execute",
         {
-            "rlm.speculation.tool": tool_name,
-            "rlm.speculation.seq": seq,
-            "rlm.speculation.source": source,
+            "speculation.tool": tool_name,
+            "speculation.seq": seq,
+            "speculation.source": source,
         },
         DEFAULT_TRACING_CONFIG,
     )
@@ -551,7 +551,7 @@ def speculation_execute_scope(
         if isinstance(error, asyncio.CancelledError):
             status = "cancelled"
         if scope.span is not None:
-            scope.span.set_attribute("rlm.speculation.status", status)
+            scope.span.set_attribute("speculation.status", status)
         duration = _finish_scope(scope, token, error)
         if scope.span is not None and duration is not None:
             _instrument("speculation.active").add(-1, {"tool.name": tool_name})
@@ -566,8 +566,8 @@ def speculation_execute_scope(
 def speculation_claim_scope(tool_name: str) -> Iterator[TraceScope]:
     """Span/metrics for a claim attempt and its wait."""
     scope, token = _start_scope(
-        "rlm.speculation.claim",
-        {"rlm.speculation.tool": tool_name},
+        "speculation.claim",
+        {"speculation.tool": tool_name},
         DEFAULT_TRACING_CONFIG,
     )
     error: BaseException | None = None
