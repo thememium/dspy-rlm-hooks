@@ -355,6 +355,7 @@ Autologging options default to enabled:
 | `log_evals` | `True` | Log evaluation traces |
 | `log_traces_from_compile` | `True` | Capture traces during compile |
 | `autolog` | `True` | Master switch for DSPy autologging |
+| `quiet` | `True` | Set the `mlflow` logger to `ERROR`, hiding INFO and WARNING output |
 
 Explicit arguments win; otherwise `MLFLOW_TRACKING_URI` and
 `MLFLOW_EXPERIMENT_NAME` are read from the environment. The helper sets

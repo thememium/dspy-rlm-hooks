@@ -19,6 +19,13 @@
   `speculation.execute` parents to the active iteration/ambient span instead
   of starting a detached trace root; claim spans still link to execution spans.
 
+- Speculation claims wait for an already-running speculation instead of
+  dispatching a duplicate race hedge when the initial wait budget expires.
+  The running speculation is evicted and the real tool runs only if the
+  claim ceiling is reached without resolution.
+- Speculation spans and metrics now use agent-agnostic `speculation.*`
+  names (`speculation.execute`, `speculation.claim`).
+
 - `Speculator.dispatch(name, args, kwargs, source=...)` exposes direct
   speculative dispatch for hosts (such as ReAct tool-call streaming) that know
   a concrete tool call without a shadow interpreter.
