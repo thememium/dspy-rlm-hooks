@@ -123,6 +123,22 @@ def test_wait_for_running_spec_failed_falls_back_to_real_tool():
     assert spec.state == "evicted"
 
 
+def test_wait_for_running_spec_resolved_at_deadline_returns_result(monkeypatch):
+    def expire():
+        clock["v"] += 100
+        return clock["v"]
+
+    clock = {"v": time.monotonic()}
+    monkeypatch.setattr(time, "monotonic", expire)
+    tool = _tool()
+    spec = _fake_spec(done=True, value="late", state="running")
+    out = _wait_for_running_spec(
+        spec, tool, ("p",), {}, _BUS, spec.key, time.perf_counter()
+    )
+    assert out == "late"
+    assert spec.state == "claimed"
+
+
 def test_wait_for_running_spec_timeout_falls_back_to_real_tool(monkeypatch):
     def expire():
         clock["v"] += 100
