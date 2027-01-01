@@ -55,10 +55,9 @@ from dspy_rlm_hooks.core import (
     PreIterationOutput,
     RLMHook,
     disable_rlm_hooks,
+    enable_rlm_hooks_with_tracing,
 )
-from dspy_rlm_hooks.core import enable_rlm_hooks as _enable_rlm_hooks_without_tracing
-from dspy_rlm_hooks.core import enable_rlm_hooks_with_tracing
-from dspy_rlm_hooks.core.tracing import _is_mlflow_tracing_available
+from dspy_rlm_hooks.core.tracing import OtelConfig, TracingConfig
 from dspy_rlm_hooks.speculation.config import SpeculationConfig, SpeculationPolicy
 from dspy_rlm_hooks.speculation.integration import (
     disable_rlm_speculation,
@@ -76,24 +75,78 @@ def enable_rlm_hooks(
     pre_execution_hook: PreExecutionHook | None = None,
     post_execution_hook: PostExecutionHook | None = None,
     post_iteration_hook: PostIterationHook | None = None,
+    otel: OtelConfig | None = None,
 ) -> None:
-    """Enable RLM lifecycle hooks and automatically use MLflow when available.
+    """Enable RLM lifecycle hooks with native OpenTelemetry instrumentation.
 
-    The optional MLflow dependency is checked in the caller's environment when
-    this function runs.  Supported MLflow installations add a span around each
-    configured hook; without MLflow, the hooks run normally without tracing.
+    No provider is required: when the application has not configured an OTEL
+    ``TracerProvider``/``MeterProvider``, spans and metrics are no-ops. The
+    library never installs, replaces, flushes, or shuts down global providers.
     """
-    implementation = (
-        enable_rlm_hooks_with_tracing
-        if _is_mlflow_tracing_available()
-        else _enable_rlm_hooks_without_tracing
-    )
-    implementation(
+    from dspy_rlm_hooks.core.patcher import enable_rlm_hooks as _native_enable
+
+    _native_enable(
         rlm,
         pre_iteration_hook=pre_iteration_hook,
         pre_execution_hook=pre_execution_hook,
         post_execution_hook=post_execution_hook,
         post_iteration_hook=post_iteration_hook,
+        otel=otel,
+    )
+
+
+def otel(
+    endpoint: str | None = None,
+    *,
+    tracer_provider: Any | None = None,
+    service_name: str | None = None,
+    headers: dict[str, str] | None = None,
+) -> Any:
+    """Send traces to any OTLP/HTTP backend with one call.
+
+    Installs a ``TracerProvider`` with an OTLP HTTP exporter only when the
+    process does not already have one. Requires the optional tracing extra:
+    ``dspy-rlm-hooks[otel]``.
+    """
+    from dspy_rlm_hooks.tracing.otel_integration import configure_otel_tracing
+
+    return configure_otel_tracing(
+        endpoint=endpoint,
+        tracer_provider=tracer_provider,
+        service_name=service_name,
+        headers=headers,
+    )
+
+
+def mlflow(
+    *,
+    tracking_uri: str | None = None,
+    experiment: str | None = None,
+    tracer_provider: Any | None = None,
+    autolog: bool = True,
+    log_compiles: bool = True,
+    log_evals: bool = True,
+    log_traces_from_compile: bool = True,
+    quiet: bool = True,
+) -> Any:
+    """Configure MLflow tracing on the shared global OpenTelemetry provider.
+
+    Requires the optional MLflow extra: ``dspy-rlm-hooks[mlflow]``. Leaves an
+    existing application tracer provider untouched and returns the MLflow
+    experiment. ``quiet`` (default ``True``) sets the ``mlflow`` logger level to
+    ``ERROR`` so MLflow's INFO and WARNING messages are hidden.
+    """
+    from dspy_rlm_hooks.tracing.mlflow_integration import configure_mlflow_tracing
+
+    return configure_mlflow_tracing(
+        tracking_uri=tracking_uri,
+        experiment=experiment,
+        tracer_provider=tracer_provider,
+        autolog=autolog,
+        log_compiles=log_compiles,
+        log_evals=log_evals,
+        log_traces_from_compile=log_traces_from_compile,
+        quiet=quiet,
     )
 
 
@@ -114,8 +167,12 @@ __all__ = [
     "PostExecutionOutput",
     "PostIterationOutput",
     "RLMHook",
+    "OtelConfig",
+    "TracingConfig",
     "enable_rlm_hooks",
     "enable_rlm_hooks_with_tracing",
+    "otel",
+    "mlflow",
     "disable_rlm_hooks",
     "enable_rlm_speculation",
     "disable_rlm_speculation",

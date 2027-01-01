@@ -20,6 +20,14 @@ import logging
 from types import MethodType
 from typing import TYPE_CHECKING, Any, cast
 
+from dspy_rlm_hooks.core.tracing import (
+    OtelConfig,
+    ainvoke_hook,
+    execute_code_scope,
+    get_tracing_config,
+    invoke_hook,
+    iteration_scope,
+)
 from dspy_rlm_hooks.core.types import (
     PostExecutionHook,
     PostExecutionOutput,
@@ -136,26 +144,32 @@ def _execute_code(self: Any, repl: Any, code: str, input_args: dict[str, Any]) -
     replacement method during :func:`enable_rlm_hooks`.
     """
     code = _with_rlm_prelude(_assemble_execution_code(repl, code))
-    try:
-        with _repl_session_scope():
-            return repl.execute(code, variables=dict(input_args))
-    except Exception as exc:  # noqa: BLE001
-        # DSPy >=3.4 separates repairable submitted-code errors from fatal
-        # process/protocol failures. A dead interpreter cannot execute the
-        # model's repairs; let the owner create a new session rather than
-        # spending every remaining iteration on the same terminal error.
-        from dspy.primitives import code_interpreter
+    config = get_tracing_config(self)
+    with execute_code_scope(config, code) as scope:
+        try:
+            with _repl_session_scope():
+                result = repl.execute(code, variables=dict(input_args))
+        except Exception as exc:  # noqa: BLE001
+            # DSPy >=3.4 separates repairable submitted-code errors from fatal
+            # process/protocol failures. A dead interpreter cannot execute the
+            # model's repairs; let the owner create a new session rather than
+            # spending every remaining iteration on the same terminal error.
+            from dspy.primitives import code_interpreter
 
-        recoverable = getattr(code_interpreter, "CodeExecutionError", None)
-        # Older DSPy uses CodeInterpreterError for both categories, so keep
-        # its original feedback behavior when no distinction is available.
-        if (
-            recoverable is not None
-            and isinstance(exc, code_interpreter.CodeInterpreterError)
-            and not isinstance(exc, recoverable)
-        ):
-            raise
-        return f"[Error] {exc}"
+            recoverable = getattr(code_interpreter, "CodeExecutionError", None)
+            # Older DSPy uses CodeInterpreterError for both categories, so keep
+            # its original feedback behavior when no distinction is available.
+            if (
+                recoverable is not None
+                and isinstance(exc, code_interpreter.CodeInterpreterError)
+                and not isinstance(exc, recoverable)
+            ):
+                raise
+            scope.set_attribute("rlm.execute.recoverable_error", True)
+            scope.set_outcome("recoverable_error")
+            return f"[Error] {exc}"
+        scope.set_outcome("ok")
+        return result
 
 
 def _uses_entry_tuple_contract(rlm: Any) -> bool:
@@ -288,11 +302,16 @@ def _post_iteration_entry_tuple(
         return processed
     repl_entry, final_outputs = processed
 
-    post_iter_out = rlm._hook_post_iteration(
-        iteration, action, code, result, _repl_history_type()(entries=entries)
+    post_iter_out = invoke_hook(
+        get_tracing_config(rlm),
+        "post_iteration",
+        rlm._hook_post_iteration,
+        iteration,
+        action,
+        code,
+        result,
+        _repl_history_type()(entries=entries),
     )
-    if asyncio.iscoroutine(post_iter_out):
-        post_iter_out = _run_async(post_iter_out)
     post_iter_out = cast(PostIterationOutput, post_iter_out)
 
     entries = list(post_iter_out.history.entries)
@@ -300,6 +319,7 @@ def _post_iteration_entry_tuple(
     repl_entry = entries[-1] if entries else repl_entry
 
     if post_iter_out.stop:
+        rlm._hook_stop_requested = True
         fallback = rlm._extract_fallback(
             variables, history, entries, output_field_names
         )
@@ -326,11 +346,16 @@ async def _apost_iteration_entry_tuple(
         return processed
     repl_entry, final_outputs = processed
 
-    post_iter_out = rlm._hook_post_iteration(
-        iteration, action, code, result, _repl_history_type()(entries=entries)
+    post_iter_out = await ainvoke_hook(
+        get_tracing_config(rlm),
+        "post_iteration",
+        rlm._hook_post_iteration,
+        iteration,
+        action,
+        code,
+        result,
+        _repl_history_type()(entries=entries),
     )
-    if asyncio.iscoroutine(post_iter_out):
-        post_iter_out = await post_iter_out
     post_iter_out = cast(PostIterationOutput, post_iter_out)
 
     entries = list(post_iter_out.history.entries)
@@ -338,6 +363,7 @@ async def _apost_iteration_entry_tuple(
     repl_entry = entries[-1] if entries else repl_entry
 
     if post_iter_out.stop:
+        rlm._hook_stop_requested = True
         fallback = rlm._extract_fallback(
             variables, history, entries, output_field_names
         )
@@ -347,7 +373,7 @@ async def _apost_iteration_entry_tuple(
     return repl_entry, final_outputs
 
 
-def _execute_iteration(
+def _execute_iteration_impl(
     self: Any,
     repl: Any,
     variables: list[REPLVariable],
@@ -367,14 +393,19 @@ def _execute_iteration(
     # --- pre-iteration hook ---
     iteration_python_code = ""
     prompt_context = ""
+    config = get_tracing_config(self)
     # DSPy >=3.5 passes dspy.History; hooks keep the REPLHistory contract.
     hook_history = _hook_history(self, history, iteration)
     if self._hook_pre_iteration:
-        pre_iter_out = self._hook_pre_iteration(
-            iteration, variables, hook_history, input_args
+        pre_iter_out = invoke_hook(
+            config,
+            "pre_iteration",
+            self._hook_pre_iteration,
+            iteration,
+            variables,
+            hook_history,
+            input_args,
         )
-        if asyncio.iscoroutine(pre_iter_out):
-            pre_iter_out = _run_async(pre_iter_out)
         pre_iter_out = cast(PreIterationOutput, pre_iter_out)
         input_args = {**input_args, **pre_iter_out.extra_vars}
         iteration_python_code = pre_iter_out.python_code
@@ -412,11 +443,16 @@ def _execute_iteration(
 
     # --- pre-execution hook ---
     if self._hook_pre_execution:
-        pre_exec_out = self._hook_pre_execution(
-            iteration, code, variables, hook_history, input_args
+        pre_exec_out = invoke_hook(
+            config,
+            "pre_execution",
+            self._hook_pre_execution,
+            iteration,
+            code,
+            variables,
+            hook_history,
+            input_args,
         )
-        if asyncio.iscoroutine(pre_exec_out):
-            pre_exec_out = _run_async(pre_exec_out)
         pre_exec_out = cast(PreExecutionOutput, pre_exec_out)
         code = pre_exec_out.code
 
@@ -426,11 +462,17 @@ def _execute_iteration(
 
     # --- post-execution hook ---
     if self._hook_post_execution:
-        post_exec_out = self._hook_post_execution(
-            iteration, code, result, variables, hook_history, input_args
+        post_exec_out = invoke_hook(
+            config,
+            "post_execution",
+            self._hook_post_execution,
+            iteration,
+            code,
+            result,
+            variables,
+            hook_history,
+            input_args,
         )
-        if asyncio.iscoroutine(post_exec_out):
-            post_exec_out = _run_async(post_exec_out)
         post_exec_out = cast(PostExecutionOutput, post_exec_out)
         result = post_exec_out.result
 
@@ -452,21 +494,27 @@ def _execute_iteration(
         )
 
     if self._hook_post_iteration and isinstance(processed, _repl_history_type()):
-        post_iter_out = self._hook_post_iteration(
-            iteration, action, code, result, processed
+        post_iter_out = invoke_hook(
+            config,
+            "post_iteration",
+            self._hook_post_iteration,
+            iteration,
+            action,
+            code,
+            result,
+            processed,
         )
-        if asyncio.iscoroutine(post_iter_out):
-            post_iter_out = _run_async(post_iter_out)
         post_iter_out = cast(PostIterationOutput, post_iter_out)
         processed = post_iter_out.history
 
         if post_iter_out.stop:
+            self._hook_stop_requested = True
             return self._extract_fallback(variables, processed, output_field_names)
 
     return processed
 
 
-async def _aexecute_iteration(
+async def _aexecute_iteration_impl(
     self: Any,
     repl: Any,
     variables: list[REPLVariable],
@@ -485,14 +533,19 @@ async def _aexecute_iteration(
     # --- pre-iteration hook ---
     iteration_python_code = ""
     prompt_context = ""
+    config = get_tracing_config(self)
     # DSPy >=3.5 passes dspy.History; hooks keep the REPLHistory contract.
     hook_history = _hook_history(self, history, iteration)
     if self._hook_pre_iteration:
-        pre_iter_out = self._hook_pre_iteration(
-            iteration, variables, hook_history, input_args
+        pre_iter_out = await ainvoke_hook(
+            config,
+            "pre_iteration",
+            self._hook_pre_iteration,
+            iteration,
+            variables,
+            hook_history,
+            input_args,
         )
-        if asyncio.iscoroutine(pre_iter_out):
-            pre_iter_out = await pre_iter_out
         pre_iter_out = cast(PreIterationOutput, pre_iter_out)
         input_args = {**input_args, **pre_iter_out.extra_vars}
         iteration_python_code = pre_iter_out.python_code
@@ -530,11 +583,16 @@ async def _aexecute_iteration(
 
     # --- pre-execution hook ---
     if self._hook_pre_execution:
-        pre_exec_out = self._hook_pre_execution(
-            iteration, code, variables, hook_history, input_args
+        pre_exec_out = await ainvoke_hook(
+            config,
+            "pre_execution",
+            self._hook_pre_execution,
+            iteration,
+            code,
+            variables,
+            hook_history,
+            input_args,
         )
-        if asyncio.iscoroutine(pre_exec_out):
-            pre_exec_out = await pre_exec_out
         pre_exec_out = cast(PreExecutionOutput, pre_exec_out)
         code = pre_exec_out.code
 
@@ -544,11 +602,17 @@ async def _aexecute_iteration(
 
     # --- post-execution hook ---
     if self._hook_post_execution:
-        post_exec_out = self._hook_post_execution(
-            iteration, code, result, variables, hook_history, input_args
+        post_exec_out = await ainvoke_hook(
+            config,
+            "post_execution",
+            self._hook_post_execution,
+            iteration,
+            code,
+            result,
+            variables,
+            hook_history,
+            input_args,
         )
-        if asyncio.iscoroutine(post_exec_out):
-            post_exec_out = await post_exec_out
         post_exec_out = cast(PostExecutionOutput, post_exec_out)
         result = post_exec_out.result
 
@@ -570,20 +634,117 @@ async def _aexecute_iteration(
         )
 
     if self._hook_post_iteration and isinstance(processed, _repl_history_type()):
-        post_iter_out = self._hook_post_iteration(
-            iteration, pred, code, result, processed
+        post_iter_out = await ainvoke_hook(
+            config,
+            "post_iteration",
+            self._hook_post_iteration,
+            iteration,
+            pred,
+            code,
+            result,
+            processed,
         )
-        if asyncio.iscoroutine(post_iter_out):
-            post_iter_out = await post_iter_out
         post_iter_out = cast(PostIterationOutput, post_iter_out)
         processed = post_iter_out.history
 
         if post_iter_out.stop:
+            self._hook_stop_requested = True
             return await self._aextract_fallback(
                 variables, processed, output_field_names
             )
 
     return processed
+
+
+def _termination_reason(rlm: Any, result: Any, iteration: int) -> str:
+    """Classify how an iteration returned without changing its value."""
+    if getattr(rlm, "_hook_stop_requested", False):
+        return "hook_stop"
+    if isinstance(result, tuple):
+        return "submitted" if len(result) > 1 and result[1] is not None else "continue"
+    try:
+        history_type = _repl_history_type()
+    except Exception:
+        history_type = ()
+    if isinstance(result, history_type):
+        if iteration + 1 >= _max_iterations(rlm):
+            return "max_iterations"
+        return "continue"
+    return "submitted"
+
+
+def _execute_iteration(
+    self: Any,
+    repl: Any,
+    variables: list[REPLVariable],
+    history: REPLHistory,
+    iteration: int,
+    input_args: dict[str, Any],
+    output_field_names: list[str],
+    interpreter_factory: Any = None,
+    sub_agent_rules: Any = None,
+) -> Prediction | REPLHistory | tuple[Any, dict[str, Any] | None]:
+    """Synchronous RLM iteration wrapped in a full-iteration span."""
+    config = get_tracing_config(self)
+    self._hook_stop_requested = False
+    with iteration_scope(config, iteration + 1, _max_iterations(self)) as scope:
+        try:
+            result = _execute_iteration_impl(
+                self,
+                repl,
+                variables,
+                history,
+                iteration,
+                input_args,
+                output_field_names,
+                interpreter_factory,
+                sub_agent_rules,
+            )
+        except asyncio.CancelledError:
+            scope.set_termination("cancelled")
+            raise
+        except BaseException:
+            scope.set_termination("failed")
+            raise
+        scope.set_termination(_termination_reason(self, result, iteration))
+        return result
+
+
+async def _aexecute_iteration(
+    self: Any,
+    repl: Any,
+    variables: list[REPLVariable],
+    history: REPLHistory,
+    iteration: int,
+    input_args: dict[str, Any],
+    output_field_names: list[str],
+    interpreter_factory: Any = None,
+    sub_agent_rules: Any = None,
+) -> Prediction | REPLHistory | tuple[Any, dict[str, Any] | None]:
+    """Asynchronous RLM iteration wrapped in a full-iteration span."""
+    config = get_tracing_config(self)
+    self._hook_stop_requested = False
+    with iteration_scope(config, iteration + 1, _max_iterations(self)) as scope:
+        try:
+            result = await _aexecute_iteration_impl(
+                self,
+                repl,
+                variables,
+                history,
+                iteration,
+                input_args,
+                output_field_names,
+                interpreter_factory,
+                sub_agent_rules,
+            )
+        except asyncio.CancelledError:
+            scope.set_termination("cancelled")
+            raise
+        except BaseException:
+            scope.set_termination("failed")
+            raise
+        scope.set_termination(_termination_reason(self, result, iteration))
+        return result
 
 
 def enable_rlm_hooks(
@@ -593,6 +754,7 @@ def enable_rlm_hooks(
     pre_execution_hook: PreExecutionHook | None = None,
     post_execution_hook: PostExecutionHook | None = None,
     post_iteration_hook: PostIterationHook | None = None,
+    otel: OtelConfig | None = None,
 ) -> None:
     """Inject lifecycle hooks into a :class:`~dspy.RLM` instance.
 
@@ -643,6 +805,7 @@ def enable_rlm_hooks(
             pre_execution_hook=pre_execution_hook,
             post_execution_hook=post_execution_hook,
             post_iteration_hook=post_iteration_hook,
+            otel=otel,
         )
         return
 
@@ -653,11 +816,24 @@ def enable_rlm_hooks(
     rlm._hook_pre_execution = pre_execution_hook
     rlm._hook_post_execution = post_execution_hook
     rlm._hook_post_iteration = post_iteration_hook
+    rlm._hook_tracing_config = otel or OtelConfig()
 
     # Bind patched methods
     rlm._execute_iteration = MethodType(_execute_iteration, rlm)
     rlm._aexecute_iteration = MethodType(_aexecute_iteration, rlm)
     rlm._execute_code = MethodType(_execute_code, rlm)
+
+    # Keep streaming speculation wrappers active when hooks are enabled after
+    # speculation: re-attach them around the freshly built iteration methods.
+    instance_attrs = getattr(rlm, "__dict__", {})
+    spec_iter = instance_attrs.get("_speculation_execute_iteration_wrapper")
+    if spec_iter is not None:
+        rlm._speculation_original_execute_iteration = rlm._execute_iteration
+        rlm._execute_iteration = spec_iter
+    spec_aiter = instance_attrs.get("_speculation_aexecute_iteration_wrapper")
+    if spec_aiter is not None:
+        rlm._speculation_original_aexecute_iteration = rlm._aexecute_iteration
+        rlm._aexecute_iteration = spec_aiter
 
 
 def disable_rlm_hooks(rlm: Any) -> None:
@@ -686,6 +862,9 @@ def disable_rlm_hooks(rlm: Any) -> None:
         "_hook_pre_execution",
         "_hook_post_execution",
         "_hook_post_iteration",
+        "_hook_tracing_config",
+        "_hook_stop_requested",
+        "_hook_turn_entries",
         "_execute_iteration",
         "_aexecute_iteration",
         "_execute_code",

@@ -1,963 +1,590 @@
-"""Tests for MLflow tracing wrapper."""
+"""Native OpenTelemetry tracing tests."""
 
 from __future__ import annotations
 
-import inspect
-import sys
-from contextlib import contextmanager
-from unittest.mock import MagicMock, patch
+import asyncio
+import time
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from opentelemetry import metrics, trace
+from opentelemetry.sdk.metrics import MeterProvider
+from opentelemetry.sdk.metrics.export import InMemoryMetricReader
+from opentelemetry.sdk.trace import TracerProvider
+from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 
 from dspy_rlm_hooks import (
+    OtelConfig,
     PostExecutionOutput,
     PostIterationOutput,
     PreExecutionOutput,
     PreIterationOutput,
+    disable_rlm_hooks,
     enable_rlm_hooks,
-    enable_rlm_hooks_with_tracing,
 )
-from dspy_rlm_hooks.core.tracing import (
-    _ensure_type,
-    _format_python_code,
-    _import_mlflow,
-    _is_mlflow_tracing_available,
-    _load_mlflow,
-    _pre_iteration_outputs,
-    _safe_serialize,
+from dspy_rlm_hooks.core.tracing import external_interpreter_spans
+from dspy_rlm_hooks.speculation.hooks import make_real_hooks
+from dspy_rlm_hooks.speculation.session import Launcher, ToolRegistry
+from dspy_rlm_hooks.speculation.store import SpecStore
+
+
+@pytest.fixture(scope="module")
+def otel_env():
+    """Configure SDK providers once for this module's process."""
+    exporter = InMemorySpanExporter()
+    provider = TracerProvider()
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+    trace.set_tracer_provider(provider)
+
+    reader = InMemoryMetricReader()
+    metrics.set_meter_provider(MeterProvider(metric_readers=[reader]))
+    yield exporter, reader
+    exporter.clear()
+
+
+@pytest.fixture(autouse=True)
+def clear_spans(otel_env):
+    exporter, _ = otel_env
+    exporter.clear()
+    yield
+    exporter.clear()
+
+
+def _action(code="x = 1"):
+    action = MagicMock()
+    action.code = code
+    action.reasoning = "reasoning"
+    return action
+
+
+def _make_rlm(mock_repl, mock_history, processed=None, action=None):
+    rlm = MagicMock()
+    rlm._execute_iteration = MagicMock()
+    rlm._aexecute_iteration = MagicMock()
+    rlm._process_execution_result = MagicMock(
+        return_value=processed if processed is not None else mock_history
+    )
+    action = action or _action()
+    rlm.generate_action = MagicMock(return_value=action)
+    rlm.generate_action.acall = AsyncMock(return_value=action)
+    rlm.max_iters = 2
+    rlm.verbose = False
+    rlm._execute_code = MagicMock(return_value="mock_result")
+    return rlm
+
+
+def _spans(otel_env):
+    exporter, _ = otel_env
+    return exporter.get_finished_spans()
+
+
+def _by_name(otel_env, name):
+    return [s for s in _spans(otel_env) if s.name == name]
+
+
+def test_no_provider_is_noop_and_disable_restores(mock_repl, mock_history):
+    rlm = _make_rlm(mock_repl, mock_history)
+    enable_rlm_hooks(rlm)
+    result = rlm._execute_iteration(mock_repl, [], mock_history, 0, {}, ["answer"])
+    assert result is mock_history
+    disable_rlm_hooks(rlm)
+    assert "_execute_iteration" not in rlm.__dict__
+    disable_rlm_hooks(rlm)  # idempotent
+
+
+def test_iteration_hook_and_execute_spans(otel_env, mock_repl, mock_history):
+    rlm = _make_rlm(mock_repl, mock_history)
+
+    def pre_iteration(iteration, variables, history, input_args):
+        return PreIterationOutput(extra_vars={"a": 1}, python_code="y = 2")
+
+    def pre_execution(iteration, code, variables, history, input_args):
+        return PreExecutionOutput(code=code + "\nz = 3")
+
+    def post_execution(iteration, code, result, variables, history, input_args):
+        return PostExecutionOutput(result=result)
+
+    def post_iteration(iteration, pred, code, result, history):
+        return PostIterationOutput(history=history)
+
+    enable_rlm_hooks(
+        rlm,
+        pre_iteration_hook=pre_iteration,
+        pre_execution_hook=pre_execution,
+        post_execution_hook=post_execution,
+        post_iteration_hook=post_iteration,
+    )
+    result = rlm._execute_iteration(
+        mock_repl, [], mock_history, 0, {"q": "x"}, ["answer"]
+    )
+    assert result is mock_history
+
+    spans = _spans(otel_env)
+    names = [s.name for s in spans]
+    assert names.count("rlm.iteration") == 1
+    for hook in ("pre_iteration", "pre_execution", "post_execution", "post_iteration"):
+        assert names.count(f"rlm.hook.{hook}") == 1
+    assert names.count("rlm.execute_code") == 1
+
+    iteration = _by_name(otel_env, "rlm.iteration")[0]
+    assert iteration.attributes["rlm.iteration.index"] == 1
+    assert iteration.attributes["rlm.termination.reason"] == "continue"
+    assert iteration.parent is None
+    for span in spans:
+        if span is iteration:
+            continue
+        assert span.parent is not None
+        assert span.parent.span_id == iteration.context.span_id
+        assert span.context.trace_id == iteration.context.trace_id
+
+
+def test_async_hooks_complete_inside_spans(otel_env, mock_repl, mock_history):
+    rlm = _make_rlm(mock_repl, mock_history)
+
+    async def pre_iteration(iteration, variables, history, input_args):
+        await asyncio.sleep(0)
+        return PreIterationOutput()
+
+    async def post_execution(iteration, code, result, variables, history, input_args):
+        await asyncio.sleep(0)
+        return PostExecutionOutput(result=result)
+
+    enable_rlm_hooks(
+        rlm,
+        pre_iteration_hook=pre_iteration,
+        post_execution_hook=post_execution,
+    )
+    result = asyncio.run(
+        rlm._aexecute_iteration(mock_repl, [], mock_history, 0, {}, ["answer"])
+    )
+    assert result is mock_history
+    assert len(_by_name(otel_env, "rlm.iteration")) == 1
+    pre = _by_name(otel_env, "rlm.hook.pre_iteration")[0]
+    assert pre.end_time >= pre.start_time
+    assert _by_name(otel_env, "rlm.hook.post_execution")
+
+
+def test_default_telemetry_contains_no_content(otel_env, mock_repl, mock_history):
+    secret = "SECRET_CANARY_123"
+    rlm = _make_rlm(mock_repl, mock_history, action=_action(f"print('{secret}')"))
+
+    def pre_iteration(iteration, variables, history, input_args):
+        return PreIterationOutput(
+            extra_vars={"secret": secret},
+            python_code=f"value = '{secret}'",
+            prompt_context=secret,
+        )
+
+    enable_rlm_hooks(
+        rlm,
+        pre_iteration_hook=pre_iteration,
+        otel=OtelConfig(
+            capture_code=False, capture_inputs=False, capture_outputs=False
+        ),
+    )
+    rlm._execute_iteration(mock_repl, [], mock_history, 0, {"q": secret}, ["answer"])
+    exported = _spans(otel_env)
+    assert exported
+    for span in exported:
+        for key, value in (span.attributes or {}).items():
+            assert secret not in str(value), f"{key} leaked content"
+
+
+def test_opt_in_content_capture_is_never_truncated(otel_env, mock_repl, mock_history):
+    rlm = _make_rlm(mock_repl, mock_history)
+
+    long_code = "y = 2\n" * 1000
+    long_context = "context " * 1000
+    long_result = "result\n" * 1000
+
+    def pre_iteration(iteration, variables, history, input_args):
+        return PreIterationOutput(
+            python_code=long_code,
+            prompt_context=long_context,
+        )
+
+    def post_execution(iteration, code, result, variables, history, input_args):
+        return PostExecutionOutput(
+            result={"text": long_result, "items": list(range(100))}
+        )
+
+    enable_rlm_hooks(
+        rlm,
+        pre_iteration_hook=pre_iteration,
+        post_execution_hook=post_execution,
+        otel=OtelConfig(capture_code=True, capture_inputs=True),
+    )
+    rlm._execute_iteration(mock_repl, [], mock_history, 0, {}, ["answer"])
+    pre = _by_name(otel_env, "rlm.hook.pre_iteration")[0]
+    assert pre.attributes["rlm.code"] == long_code
+    assert pre.attributes["rlm.prompt_context"] == long_context
+    assert pre.attributes["rlm.variables.injected"] == 0
+    post = _by_name(otel_env, "rlm.hook.post_execution")[0]
+    preview = post.attributes["rlm.result.preview"]
+    assert preview["text"] == long_result
+    assert list(preview["items"]) == list(range(100))
+
+
+def test_hook_exception_records_type_not_message(otel_env, mock_repl, mock_history):
+    rlm = _make_rlm(mock_repl, mock_history)
+
+    def pre_iteration(iteration, variables, history, input_args):
+        raise ValueError("SECRET_ERROR_TEXT")
+
+    enable_rlm_hooks(rlm, pre_iteration_hook=pre_iteration)
+    with pytest.raises(ValueError):
+        rlm._execute_iteration(mock_repl, [], mock_history, 0, {}, ["answer"])
+    pre = _by_name(otel_env, "rlm.hook.pre_iteration")[0]
+    assert pre.attributes["error.type"] == "ValueError"
+    assert pre.status.status_code.name == "ERROR"
+    assert "SECRET_ERROR_TEXT" not in str(pre.events)
+    assert pre.status.description in (None, "")
+
+
+def test_external_interpreter_spans_suppressed(otel_env, mock_repl, mock_history):
+    rlm = _make_rlm(mock_repl, mock_history)
+    enable_rlm_hooks(rlm)
+    with external_interpreter_spans():
+        rlm._execute_iteration(mock_repl, [], mock_history, 0, {}, ["answer"])
+    assert not _by_name(otel_env, "rlm.execute_code")
+
+
+def test_disable_flag_emits_no_spans(otel_env, mock_repl, mock_history):
+    rlm = _make_rlm(mock_repl, mock_history)
+    enable_rlm_hooks(rlm, otel=OtelConfig(enabled=False))
+    rlm._execute_iteration(mock_repl, [], mock_history, 0, {}, ["answer"])
+    assert not _spans(otel_env)
+
+
+def test_iteration_and_hook_metrics(otel_env, mock_repl, mock_history):
+    _, reader = otel_env
+    rlm = _make_rlm(mock_repl, mock_history)
+
+    def pre_iteration(iteration, variables, history, input_args):
+        return PreIterationOutput()
+
+    enable_rlm_hooks(rlm, pre_iteration_hook=pre_iteration)
+    rlm._execute_iteration(mock_repl, [], mock_history, 0, {}, ["answer"])
+    metric_names = set()
+    for rm in reader.get_metrics_data().resource_metrics:
+        for sm in rm.scope_metrics:
+            for metric in sm.metrics:
+                metric_names.add(metric.name)
+    assert "rlm.iteration.count" in metric_names
+    assert "rlm.iteration.duration" in metric_names
+    assert "rlm.hook.calls" in metric_names
+    assert "rlm.hook.duration" in metric_names
+
+
+def test_stream_turn_captures_active_otel_context_for_shadow_dispatch(otel_env):
+    from unittest.mock import MagicMock
+
+    from dspy_rlm_hooks.speculation.session import StreamTurn
+    from dspy_rlm_hooks.speculation.streaming import StreamSegmenter
+
+    shadow = MagicMock()
+    shadow.hooks = {"lookup": object()}
+    shadow._last_peek_tally = {}
+    turn = StreamTurn(StreamSegmenter(), shadow=shadow, peek=False)
+
+    with trace.get_tracer("test").start_as_current_span("auto-parent") as parent:
+        turn.feed("```repl\nx = lookup(1)\n```\n")
+
+    context = shadow.set_dispatch_context.call_args[0][0]
+    current = context.run(trace.get_current_span)
+    assert current.get_span_context().span_id == parent.get_span_context().span_id
+
+
+def test_speculation_spans_parent_link_and_metrics(otel_env):
+    _, reader = otel_env
+    registry = ToolRegistry()
+    registry.register(
+        "lookup",
+        lambda x: (time.sleep(0.01), x * 2)[1],
+        speculatable=True,
+        pure=True,
+    )
+    store = SpecStore()
+    bus = MagicMock()
+    launcher = Launcher(store, bus=bus, latency_aware=False)
+    try:
+        with trace.get_tracer("test").start_as_current_span("test.parent"):
+            tool_spec = registry.get("lookup")
+            assert tool_spec is not None
+            spec = launcher.dispatch(tool_spec, (3,), {}, "shadow")
+            assert spec is not None
+            assert spec.wait(2.0)
+        hooks = make_real_hooks(registry, store, launcher, bus)
+        assert hooks["lookup"](3) == 6
+
+        spans = _spans(otel_env)
+        worker = [s for s in spans if s.name == "speculation.execute"][0]
+        parent = [s for s in spans if s.name == "test.parent"][0]
+        assert worker.parent.span_id == parent.context.span_id
+        claim = [s for s in spans if s.name == "speculation.claim"]
+        assert claim
+        assert claim[0].links
+        assert claim[0].links[0].context.span_id == worker.context.span_id
+        assert claim[0].links[0].context.trace_id == worker.context.trace_id
+        assert claim[0].attributes["speculation.outcome"] == "hit_ready"
+    finally:
+        launcher.shutdown()
+
+    evicted = 0
+    for rm in reader.get_metrics_data().resource_metrics:
+        for sm in rm.scope_metrics:
+            for metric in sm.metrics:
+                if metric.name == "speculation.executed":
+                    evicted += 1
+    assert evicted == 1
+
+
+def test_event_bus_unsubscribe_and_bounded_history():
+    from dspy_rlm_hooks.speculation.session import EventBus
+
+    bus = EventBus(max_history=2)
+    calls = []
+    fn = lambda kind, data: calls.append(kind)  # noqa: E731
+    bus.subscribe(fn)
+    bus.emit("a")
+    bus.emit("b")
+    bus.emit("c")
+    assert [kind for kind, _ in bus.history] == ["b", "c"]
+    bus.unsubscribe(fn)
+    bus.unsubscribe(fn)
+    bus.emit("d")
+    assert calls == ["a", "b", "c"]
+
+
+def test_package_works_without_opentelemetry_installed():
+    """Importing and running hooks must not require the optional OTEL extra."""
+    import subprocess
+    import sys
+
+    script = """
+import sys
+from unittest.mock import MagicMock
+
+class BlockOTel:
+    def find_spec(self, fullname, path=None, target=None):
+        if fullname == "opentelemetry" or fullname.startswith("opentelemetry."):
+            raise ModuleNotFoundError(
+                "No module named 'opentelemetry'", name="opentelemetry"
+            )
+        return None
+
+sys.meta_path.insert(0, BlockOTel())
+
+from dspy_rlm_hooks import (
+    PreIterationOutput,
+    OtelConfig,
+    disable_rlm_hooks,
+    enable_rlm_hooks,
 )
+from dspy_rlm_hooks.core import tracing
+
+assert tracing._OTEL_AVAILABLE is False
+
+rlm = MagicMock()
+rlm._execute_iteration = MagicMock()
+rlm._aexecute_iteration = MagicMock()
+rlm._process_execution_result = MagicMock(return_value=MagicMock())
+action = MagicMock()
+action.code = "x = 1"
+action.reasoning = "r"
+rlm.generate_action = MagicMock(return_value=action)
+rlm.max_iters = 2
+rlm.verbose = False
+rlm._execute_code = MagicMock(return_value="ok")
+repl = MagicMock()
+repl.repl_globals = ""
+repl.execute = MagicMock(return_value="ok")
+history = MagicMock()
+history.entries = []
+
+def pre_iteration(iteration, variables, history, input_args):
+    return PreIterationOutput(extra_vars={"a": 1})
+
+enable_rlm_hooks(
+    rlm,
+    pre_iteration_hook=pre_iteration,
+    otel=OtelConfig(capture_code=True),
+)
+result = rlm._execute_iteration(repl, [], history, 0, {}, ["answer"])
+assert result is rlm._process_execution_result.return_value
+disable_rlm_hooks(rlm)
+print("ok")
+"""
+    result = subprocess.run(
+        [sys.executable, "-c", script],
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip().endswith("ok")
+
+
+def test_otel_config_rejects_invalid_interpreter_spans():
+    from typing import Any, cast
+
+    with pytest.raises(ValueError, match="interpreter_spans must be"):
+        OtelConfig(interpreter_spans=cast(Any, "bogus"))
+
+
+def test_noop_metric_absorbs_measurements():
+    from dspy_rlm_hooks.core import tracing
+
+    metric = tracing._NoopMetric()
+    assert metric.add(1, {"tool.name": "x"}) is None
+    assert metric.record(1.5, {"tool.name": "x"}) is None
+
+
+def test_tracer_and_instrument_noop_without_otel(monkeypatch):
+    from dspy_rlm_hooks.core import tracing
+
+    monkeypatch.setattr(tracing, "_OTEL_AVAILABLE", False)
+    tracing._tracer.cache_clear()
+    try:
+        assert tracing._tracer() is None
+        assert tracing._instrument("iteration.count") is tracing._NOOP_METRIC
+    finally:
+        tracing._tracer.cache_clear()
+
+
+def test_sanitize_text_handles_unrepresentable_values():
+    from dspy_rlm_hooks.core import tracing
+
+    class BadRepr:
+        def __repr__(self):
+            raise RuntimeError("cannot represent")
+
+    assert tracing.sanitize_text(BadRepr()) == "<unrepresentable BadRepr>"
+
+
+def test_annotate_hook_early_returns():
+    from dspy_rlm_hooks.core import tracing
+
+    config = OtelConfig()
+    span = MagicMock()
+    calls = []
+    span.set_attribute.side_effect = lambda key, value: calls.append((key, value))
+
+    scope = tracing.TraceScope(span, config)
+    tracing._annotate_hook(
+        tracing._NoopScope(), "pre_iteration", (0, [], [], {}), None, config
+    )
+    tracing._annotate_hook(scope, "unknown_hook", (), None, config)
+    tracing._annotate_hook(scope, "pre_iteration", (0, [], [], {}), None, config)
+
+    assert calls == [
+        ("rlm.iteration.index", 1),
+        ("rlm.variables.count", 0),
+        ("rlm.history.count", 0),
+    ]
 
 
-@pytest.fixture
-def mock_mlflow():
-    """Mock MLflow while keeping hook and execution spans independently inspectable."""
-    mock_span = MagicMock()
-    mock_span.set_inputs = MagicMock()
-    mock_span.set_outputs = MagicMock()
-    created_spans = []
-
-    @contextmanager
-    def mock_start_span(name):
-        if name.startswith("rlm_hook/"):
-            span = mock_span
-        else:
-            span = MagicMock()
-            span.set_inputs = MagicMock()
-            span.set_outputs = MagicMock()
-        span.name = name
-        created_spans.append(span)
-        yield span
-
-    mock_mlflow_module = MagicMock()
-    mock_mlflow_module.start_span = mock_start_span
-    mock_mlflow_module.created_spans = created_spans
-
-    with patch(
-        "dspy_rlm_hooks.core.tracing._import_mlflow", return_value=mock_mlflow_module
-    ):
-        yield mock_mlflow_module, mock_span
-
-
-class TestTracingPreIteration:
-    """Tests for traced pre_iteration hooks."""
-
-    def test_pre_iteration_creates_span(
-        self, mock_rlm, mock_repl, mock_history, mock_variables, mock_mlflow
-    ):
-        """Test that pre_iteration hook creates an MLflow span."""
-        mlflow_mod, mock_span = mock_mlflow
-
-        def inject_hook(iteration, variables, history, input_args):
-            return PreIterationOutput(extra_vars={"context": "test"})
-
-        enable_rlm_hooks_with_tracing(mock_rlm, pre_iteration_hook=inject_hook)
-
-        action = MagicMock()
-        action.code = "print('hello')"
-        action.reasoning = "test"
-        mock_rlm.generate_action.return_value = action
-        mock_rlm._process_execution_result.return_value = mock_history
-
-        mock_rlm._execute_iteration(
-            mock_repl, mock_variables, mock_history, 0, {"question": "test"}, ["answer"]
-        )
-
-        # Verify span was created with correct name
-        assert mock_span.name == "rlm_hook/pre_iteration"
-
-    def test_pre_iteration_records_inputs_and_outputs(
-        self, mock_rlm, mock_repl, mock_history, mock_variables, mock_mlflow
-    ):
-        """Test that pre_iteration hook records inputs and outputs on the span."""
-        mlflow_mod, mock_span = mock_mlflow
-
-        def inject_hook(iteration, variables, history, input_args):
-            return PreIterationOutput(
-                extra_vars={"context": "test"},
-                python_code="current = True",
-                persistent_python_code="import math",
-                prompt_context="Check the calculation.",
-            )
-
-        enable_rlm_hooks_with_tracing(mock_rlm, pre_iteration_hook=inject_hook)
-
-        action = MagicMock()
-        action.code = "print('hello')"
-        action.reasoning = "test"
-        mock_rlm.generate_action.return_value = action
-        mock_rlm._process_execution_result.return_value = mock_history
-
-        mock_rlm._execute_iteration(
-            mock_repl, mock_variables, mock_history, 0, {"question": "test"}, ["answer"]
-        )
-
-        # Verify inputs were recorded
-        mock_span.set_inputs.assert_called_once()
-        inputs = mock_span.set_inputs.call_args[0][0]
-        assert inputs["iteration"] == 0
-        assert "question" in inputs["input_args"]
-
-        # Verify outputs were recorded
-        mock_span.set_outputs.assert_called_once()
-        outputs = mock_span.set_outputs.call_args[0][0]
-        assert outputs["extra_vars"]["context"] == "test"
-        assert outputs["python_code"] == "```python\ncurrent = True\n```"
-        assert outputs["persistent_python_code"] == "```python\nimport math\n```"
-        assert outputs["prompt_context"] == "Check the calculation."
-
-    def test_pre_iteration_still_injects_variables(
-        self, mock_rlm, mock_repl, mock_history, mock_variables, mock_mlflow
-    ):
-        """Test that tracing wrapper preserves variable injection behavior."""
-        mlflow_mod, mock_span = mock_mlflow
+def test_run_sync_creates_new_loop_when_loop_running(monkeypatch):
+    from dspy_rlm_hooks.core import tracing
 
-        def inject_hook(iteration, variables, history, input_args):
-            return PreIterationOutput(extra_vars={"debug": True, "count": 42})
+    loop = MagicMock()
+    loop.run_until_complete.return_value = 7
+    monkeypatch.setattr(tracing.asyncio, "get_running_loop", lambda: MagicMock())
+    monkeypatch.setattr(tracing.asyncio, "new_event_loop", lambda: loop)
 
-        enable_rlm_hooks_with_tracing(mock_rlm, pre_iteration_hook=inject_hook)
+    async def value():
+        return 7
 
-        action = MagicMock()
-        action.code = "print('hello')"
-        action.reasoning = "test"
-        mock_rlm.generate_action.return_value = action
-        mock_rlm._process_execution_result.return_value = mock_history
+    coro = value()
+    try:
+        assert tracing._run_sync(coro) == 7
+    finally:
+        coro.close()
+    loop.run_until_complete.assert_called_once_with(coro)
+    loop.close.assert_called_once()
 
-        mock_rlm._execute_iteration(
-            mock_repl, mock_variables, mock_history, 0, {"question": "test"}, ["answer"]
-        )
 
-        # Verify variables were actually injected into execution
-        mock_repl.execute.assert_called_once()
-        call_args = mock_repl.execute.call_args
-        assert call_args.kwargs["variables"]["debug"] is True
-        assert call_args.kwargs["variables"]["count"] == 42
+@pytest.mark.asyncio
+async def test_ainvoke_hook_records_error_and_reraises():
+    from dspy_rlm_hooks.core import tracing
 
-        outputs = mock_span.set_outputs.call_args[0][0]
-        assert outputs == {"extra_vars": {"debug": True, "count": 42}}
+    async def boom(*args):
+        raise ValueError("hook failed")
 
-
-class TestTracingPreExecution:
-    """Tests for traced pre_execution hooks."""
-
-    def test_pre_execution_creates_span(
-        self, mock_rlm, mock_repl, mock_history, mock_variables, mock_mlflow
-    ):
-        """Test that pre_execution hook creates an MLflow span."""
-        mlflow_mod, mock_span = mock_mlflow
-
-        def rewrite_hook(iteration, code, variables, history, input_args):
-            return PreExecutionOutput(code=f"# modified\n{code}")
-
-        enable_rlm_hooks_with_tracing(mock_rlm, pre_execution_hook=rewrite_hook)
-
-        action = MagicMock()
-        action.code = "print('hello')"
-        action.reasoning = "test"
-        mock_rlm.generate_action.return_value = action
-        mock_rlm._process_execution_result.return_value = mock_history
-
-        mock_rlm._execute_iteration(
-            mock_repl, mock_variables, mock_history, 0, {"question": "test"}, ["answer"]
-        )
-
-        assert mock_span.name == "rlm_hook/pre_execution"
-
-    def test_pre_execution_records_inputs_and_outputs(
-        self, mock_rlm, mock_repl, mock_history, mock_variables, mock_mlflow
-    ):
-        """Test that pre_execution hook records original and modified code."""
-        mlflow_mod, mock_span = mock_mlflow
-
-        def rewrite_hook(iteration, code, variables, history, input_args):
-            return PreExecutionOutput(code=f"# modified\n{code}")
-
-        enable_rlm_hooks_with_tracing(mock_rlm, pre_execution_hook=rewrite_hook)
-
-        action = MagicMock()
-        action.code = "print('hello')"
-        action.reasoning = "test"
-        mock_rlm.generate_action.return_value = action
-        mock_rlm._process_execution_result.return_value = mock_history
-
-        mock_rlm._execute_iteration(
-            mock_repl, mock_variables, mock_history, 0, {"question": "test"}, ["answer"]
-        )
-
-        inputs = mock_span.set_inputs.call_args[0][0]
-        assert inputs["original_code"] == "```python\nprint('hello')\n```"
-
-        outputs = mock_span.set_outputs.call_args[0][0]
-        assert outputs["modified_code"] == (
-            "```python\n# modified\nprint('hello')\n```"
-        )
-
-    def test_pre_execution_still_rewrites_code(
-        self, mock_rlm, mock_repl, mock_history, mock_variables, mock_mlflow
-    ):
-        """Test that tracing wrapper preserves code rewriting behavior."""
-        mlflow_mod, mock_span = mock_mlflow
-
-        def rewrite_hook(iteration, code, variables, history, input_args):
-            return PreExecutionOutput(code=f"# rewritten\n{code}")
-
-        enable_rlm_hooks_with_tracing(mock_rlm, pre_execution_hook=rewrite_hook)
-
-        action = MagicMock()
-        action.code = "print('hello')"
-        action.reasoning = "test"
-        mock_rlm.generate_action.return_value = action
-        mock_rlm._process_execution_result.return_value = mock_history
-
-        mock_rlm._execute_iteration(
-            mock_repl, mock_variables, mock_history, 0, {"question": "test"}, ["answer"]
-        )
-
-        call_args = mock_repl.execute.call_args
-        assert call_args.args[0] == "# rewritten\nprint('hello')"
-
-
-class TestTracingPostExecution:
-    """Tests for traced post_execution hooks."""
-
-    def test_post_execution_creates_span(
-        self, mock_rlm, mock_repl, mock_history, mock_variables, mock_mlflow
-    ):
-        """Test that post_execution hook creates an MLflow span."""
-        mlflow_mod, mock_span = mock_mlflow
-
-        def transform_hook(iteration, code, result, variables, history, input_args):
-            return PostExecutionOutput(result=f"transformed: {result}")
-
-        enable_rlm_hooks_with_tracing(mock_rlm, post_execution_hook=transform_hook)
-
-        action = MagicMock()
-        action.code = "print('hello')"
-        action.reasoning = "test"
-        mock_rlm.generate_action.return_value = action
-        mock_rlm._process_execution_result.return_value = mock_history
-
-        mock_rlm._execute_iteration(
-            mock_repl, mock_variables, mock_history, 0, {"question": "test"}, ["answer"]
-        )
-
-        assert mock_span.name == "rlm_hook/post_execution"
-
-    def test_post_execution_records_inputs_and_outputs(
-        self, mock_rlm, mock_repl, mock_history, mock_variables, mock_mlflow
-    ):
-        """Test that post_execution hook records original and final result."""
-        mlflow_mod, mock_span = mock_mlflow
-
-        def transform_hook(iteration, code, result, variables, history, input_args):
-            return PostExecutionOutput(result=f"transformed: {result}")
-
-        enable_rlm_hooks_with_tracing(mock_rlm, post_execution_hook=transform_hook)
-
-        action = MagicMock()
-        action.code = "print('hello')"
-        action.reasoning = "test"
-        mock_rlm.generate_action.return_value = action
-        mock_rlm._process_execution_result.return_value = mock_history
-
-        mock_rlm._execute_iteration(
-            mock_repl, mock_variables, mock_history, 0, {"question": "test"}, ["answer"]
-        )
-
-        inputs = mock_span.set_inputs.call_args[0][0]
-        assert inputs["code"] == "```python\nprint('hello')\n```"
-
-        outputs = mock_span.set_outputs.call_args[0][0]
-        assert "transformed:" in outputs["final_result"]
-
-
-class TestTracingPostIteration:
-    """Tests for traced post_iteration hooks."""
-
-    def test_post_iteration_creates_span(
-        self, mock_rlm, mock_repl, mock_history, mock_variables, mock_mlflow
-    ):
-        """Test that post_iteration hook creates an MLflow span."""
-        mlflow_mod, mock_span = mock_mlflow
-
-        def post_iter_hook(iteration, pred, code, result, history):
-            return PostIterationOutput(history=history)
-
-        enable_rlm_hooks_with_tracing(mock_rlm, post_iteration_hook=post_iter_hook)
-
-        action = MagicMock()
-        action.code = "print('hello')"
-        action.reasoning = "test"
-        mock_rlm.generate_action.return_value = action
-        mock_rlm._process_execution_result.return_value = mock_history
-
-        mock_rlm._execute_iteration(
-            mock_repl, mock_variables, mock_history, 0, {"question": "test"}, ["answer"]
-        )
-
-        assert mock_span.name == "rlm_hook/post_iteration"
-
-    def test_post_iteration_records_stop_flag(
-        self, mock_rlm, mock_repl, mock_history, mock_variables, mock_mlflow
-    ):
-        """Test that post_iteration hook records the stop flag."""
-        mlflow_mod, mock_span = mock_mlflow
-
-        def post_iter_hook(iteration, pred, code, result, history):
-            return PostIterationOutput(history=history, stop=True)
-
-        enable_rlm_hooks_with_tracing(mock_rlm, post_iteration_hook=post_iter_hook)
-
-        action = MagicMock()
-        action.code = "print('hello')"
-        action.reasoning = "test"
-        mock_rlm.generate_action.return_value = action
-        mock_rlm._process_execution_result.return_value = mock_history
-        mock_rlm._extract_fallback.return_value = MagicMock()
-
-        mock_rlm._execute_iteration(
-            mock_repl, mock_variables, mock_history, 0, {"question": "test"}, ["answer"]
-        )
-
-        inputs = mock_span.set_inputs.call_args[0][0]
-        assert inputs["code"] == "```python\nprint('hello')\n```"
-
-        outputs = mock_span.set_outputs.call_args[0][0]
-        assert outputs["stop"] is True
-
-
-class TestTracingIterationNaming:
-    """Tests that span names remain stable across iterations."""
-
-    def test_iteration_number_omitted_from_span_name(
-        self, mock_rlm, mock_repl, mock_history, mock_variables, mock_mlflow
-    ):
-        """Test that iteration numbers do not appear in the span name."""
-        mlflow_mod, mock_span = mock_mlflow
-        span_names = []
-
-        original_start_span = mlflow_mod.start_span
-
-        @contextmanager
-        def tracking_start_span(name):
-            span_names.append(name)
-            with original_start_span(name) as span:
-                yield span
-
-        mlflow_mod.start_span = tracking_start_span
-
-        def hook(iteration, variables, history, input_args):
-            return PreIterationOutput()
-
-        enable_rlm_hooks_with_tracing(mock_rlm, pre_iteration_hook=hook)
-
-        action = MagicMock()
-        action.code = "print('hello')"
-        action.reasoning = "test"
-        mock_rlm.generate_action.return_value = action
-        mock_rlm._process_execution_result.return_value = mock_history
-
-        # Run iteration 0
-        mock_rlm._execute_iteration(
-            mock_repl, mock_variables, mock_history, 0, {"question": "test"}, ["answer"]
-        )
-        # Run iteration 3
-        mock_rlm._execute_iteration(
-            mock_repl, mock_variables, mock_history, 3, {"question": "test"}, ["answer"]
-        )
-
-        assert span_names == [
-            "rlm_hook/pre_iteration",
-            "rlm/execute_code",
-            "rlm_hook/pre_iteration",
-            "rlm/execute_code",
-        ]
-        recorded_iterations = [
-            call.args[0]["iteration"] for call in mock_span.set_inputs.call_args_list
-        ]
-        assert recorded_iterations == [0, 3]
-
-
-class TestTracingAllHooks:
-    """Tests for all hooks enabled simultaneously with tracing."""
-
-    def test_all_hooks_create_spans(
-        self, mock_rlm, mock_repl, mock_history, mock_variables, mock_mlflow
-    ):
-        """Test that all four hooks create their respective spans."""
-        mlflow_mod, mock_span = mock_mlflow
-        span_names = []
-
-        original_start_span = mlflow_mod.start_span
-
-        @contextmanager
-        def tracking_start_span(name):
-            span_names.append(name)
-            with original_start_span(name) as span:
-                yield span
-
-        mlflow_mod.start_span = tracking_start_span
-
-        enable_rlm_hooks_with_tracing(
-            mock_rlm,
-            pre_iteration_hook=lambda iteration, variables, history, input_args: (
-                PreIterationOutput()
-            ),
-            pre_execution_hook=lambda iteration, code, variables, history, input_args: (
-                PreExecutionOutput(code=code)
-            ),
-            post_execution_hook=lambda iteration, code, result, variables, history, input_args: (
-                PostExecutionOutput(result=result)
-            ),
-            post_iteration_hook=lambda iteration, pred, code, result, history: (
-                PostIterationOutput(history=history)
-            ),
-        )
-
-        action = MagicMock()
-        action.code = "print('hello')"
-        action.reasoning = "test"
-        mock_rlm.generate_action.return_value = action
-        mock_rlm._process_execution_result.return_value = mock_history
-
-        mock_rlm._execute_iteration(
-            mock_repl, mock_variables, mock_history, 0, {"question": "test"}, ["answer"]
-        )
-
-        assert span_names == [
-            "rlm_hook/pre_iteration",
-            "rlm_hook/pre_execution",
-            "rlm/execute_code",
-            "rlm_hook/post_execution",
-            "rlm_hook/post_iteration",
-        ]
-
-
-class TestTracingExecuteCode:
-    """Tests for the span around the final RLM interpreter execution."""
-
-    @staticmethod
-    def _execute_span(mlflow_mod):
-        return next(
-            span for span in mlflow_mod.created_spans if span.name == "rlm/execute_code"
-        )
-
-    def test_execute_span_records_final_assembled_code_and_variables(
-        self, mock_rlm, mock_repl, mock_history, mock_variables, mock_mlflow
-    ):
-        mlflow_mod, _ = mock_mlflow
-
-        def inject_hook(iteration, variables, history, input_args):
-            return PreIterationOutput(
-                extra_vars={"injected": "value"},
-                python_code="CURRENT = True",
-                persistent_python_code="seed = 7",
-                prompt_context="Use the seeded value.",
-            )
-
-        def rewrite_hook(iteration, code, variables, history, input_args):
-            return PreExecutionOutput(code=f"# rewritten\n{code}")
-
-        enable_rlm_hooks_with_tracing(
-            mock_rlm,
-            pre_iteration_hook=inject_hook,
-            pre_execution_hook=rewrite_hook,
-        )
-
-        action = MagicMock(code="print(seed)", reasoning="test")
-        mock_rlm.generate_action.return_value = action
-        mock_rlm._process_execution_result.return_value = mock_history
-        mock_repl.execute.return_value = "7"
-
-        mock_rlm._execute_iteration(
-            mock_repl,
-            mock_variables,
-            mock_history,
+    with pytest.raises(ValueError, match="hook failed"):
+        await tracing.ainvoke_hook(
+            OtelConfig(enabled=False),
+            "pre_iteration",
+            boom,
             0,
-            {"question": "test"},
-            ["answer"],
-        )
-
-        executed_code = "seed = 7\nCURRENT = True\n# rewritten\nprint(seed)"
-        execute_span = self._execute_span(mlflow_mod)
-        execute_inputs = execute_span.set_inputs.call_args.args[0]
-        assert execute_inputs == {
-            "code": _format_python_code(executed_code),
-            "input_args": {
-                "question": "test",
-                "injected": "value",
-            },
-        }
-        assert mock_repl.execute.call_args.args[0] == executed_code
-        assert execute_span.set_outputs.call_args.args[0] == {"result": "7"}
-
-    def test_execute_span_is_created_without_lifecycle_hooks(
-        self, mock_rlm, mock_repl, mock_history, mock_variables, mock_mlflow
-    ):
-        mlflow_mod, _ = mock_mlflow
-        enable_rlm_hooks_with_tracing(mock_rlm)
-
-        action = MagicMock(code="print('hello')", reasoning="test")
-        mock_rlm.generate_action.return_value = action
-        mock_rlm._process_execution_result.return_value = mock_history
-
-        mock_rlm._execute_iteration(
-            mock_repl,
-            mock_variables,
-            mock_history,
-            0,
-            {"question": "test"},
-            ["answer"],
-        )
-
-        execute_span = self._execute_span(mlflow_mod)
-        execute_inputs = execute_span.set_inputs.call_args.args[0]
-        assert execute_inputs["code"] == "```python\nprint('hello')\n```"
-
-    @pytest.mark.asyncio
-    async def test_execute_span_is_created_for_async_iteration(
-        self, mock_rlm, mock_repl, mock_history, mock_variables, mock_mlflow
-    ):
-        mlflow_mod, _ = mock_mlflow
-        enable_rlm_hooks_with_tracing(mock_rlm)
-
-        action = MagicMock(code="print('async')", reasoning="test")
-        mock_rlm.generate_action.acall.return_value = action
-        mock_rlm._process_execution_result.return_value = mock_history
-
-        await mock_rlm._aexecute_iteration(
-            mock_repl,
-            mock_variables,
-            mock_history,
-            0,
-            {"question": "test"},
-            ["answer"],
-        )
-
-        execute_span = self._execute_span(mlflow_mod)
-        execute_inputs = execute_span.set_inputs.call_args.args[0]
-        assert execute_inputs["code"] == "```python\nprint('async')\n```"
-
-
-class TestTracingImportError:
-    """Tests for MLflow import error handling."""
-
-    def test_raises_import_error_when_mlflow_missing(self, mock_rlm):
-        """Test that enable_rlm_hooks_with_tracing raises ImportError when mlflow is not installed."""
-        with patch(
-            "dspy_rlm_hooks.core.tracing._import_mlflow",
-            side_effect=ImportError("mlflow is required"),
-        ):
-            with pytest.raises(ImportError, match="mlflow is required"):
-                enable_rlm_hooks_with_tracing(
-                    mock_rlm,
-                    pre_iteration_hook=lambda iteration, variables, history, input_args: (
-                        PreIterationOutput()
-                    ),
-                )
-
-    def test_no_hooks_still_requires_mlflow(self, mock_rlm):
-        """Test that even with no hooks, mlflow import is validated."""
-        with patch(
-            "dspy_rlm_hooks.core.tracing._import_mlflow",
-            side_effect=ImportError("mlflow is required"),
-        ):
-            with pytest.raises(ImportError, match="mlflow is required"):
-                enable_rlm_hooks_with_tracing(mock_rlm)
-
-
-class TestPreIterationOutputs:
-    """Tests for concise pre-iteration trace outputs."""
-
-    def test_omits_unset_optional_fields(self):
-        outputs = _pre_iteration_outputs(PreIterationOutput())
-
-        assert outputs == {"extra_vars": {}}
-
-    def test_preserves_explicit_persistent_clear(self):
-        outputs = _pre_iteration_outputs(PreIterationOutput(persistent_python_code=""))
-
-        assert "python_code" not in outputs
-        assert outputs["persistent_python_code"] == "```python\n\n```"
-
-
-class TestFormatPythonCode:
-    """Tests for Python code formatting in MLflow traces."""
-
-    def test_wraps_code_in_python_fence(self):
-        assert _format_python_code("print('hello')") == (
-            "```python\nprint('hello')\n```"
-        )
-
-    def test_formats_empty_code(self):
-        assert _format_python_code("") == "```python\n\n```"
-
-    def test_preserves_trailing_newline(self):
-        assert _format_python_code("print('hello')\n") == (
-            "```python\nprint('hello')\n```"
-        )
-
-    def test_embedded_fence_uses_longer_outer_fence(self):
-        code = 'message = """\n```python\nnested()\n```\n"""'
-        assert _format_python_code(code) == f"````python\n{code}\n````"
-
-    def test_handles_arbitrary_backtick_runs(self):
-        code = "value = '`````'"
-        assert _format_python_code(code) == f"``````python\n{code}\n``````"
-
-
-class TestSafeSerialize:
-    """Tests for _safe_serialize helper."""
-
-    def test_none_passthrough(self):
-        """Test that None passes through unchanged."""
-        assert _safe_serialize(None) is None
-
-    def test_bool_passthrough(self):
-        """Test that booleans pass through unchanged."""
-        assert _safe_serialize(True) is True
-        assert _safe_serialize(False) is False
-
-    def test_int_passthrough(self):
-        """Test that integers pass through unchanged."""
-        assert _safe_serialize(42) == 42
-        assert _safe_serialize(0) == 0
-        assert _safe_serialize(-1) == -1
-
-    def test_float_passthrough(self):
-        """Test that floats pass through unchanged."""
-        assert _safe_serialize(3.14) == 3.14
-        assert _safe_serialize(0.0) == 0.0
-
-    def test_string_passthrough(self):
-        """Test that strings pass through unchanged."""
-        assert _safe_serialize("hello") == "hello"
-        assert _safe_serialize("") == ""
-
-    def test_dict_recursive(self):
-        """Test that dicts are serialized recursively."""
-        result = _safe_serialize({"key": "value", "num": 42})
-        assert result == {"key": "value", "num": 42}
-
-    def test_dict_with_nested_complex(self):
-        """Test that dicts with complex values use repr."""
-        result = _safe_serialize({"obj": object()})
-        assert "object" in result["obj"]
-
-    def test_list_recursive(self):
-        """Test that lists are serialized recursively."""
-        result = _safe_serialize([1, "two", None])
-        assert result == [1, "two", None]
-
-    def test_tuple_converted_to_list(self):
-        """Test that tuples are converted to lists."""
-        result = _safe_serialize((1, 2, 3))
-        assert result == [1, 2, 3]
-        assert isinstance(result, list)
-
-    def test_complex_object_uses_repr(self):
-        """Test that complex objects fall back to repr."""
-
-        class CustomObj:
-            def __repr__(self):
-                return "CustomObj()"
-
-        result = _safe_serialize(CustomObj())
-        assert result == "CustomObj()"
-
-    def test_nested_dict_and_list(self):
-        """Test deeply nested structures."""
-        data = {"a": [1, {"b": (2, 3)}]}
-        result = _safe_serialize(data)
-        assert result == {"a": [1, {"b": [2, 3]}]}
-
-
-class TestEnsureType:
-    """Tests for _ensure_type helper."""
-
-    def test_matching_type_returns_value(self):
-        """Test that a correctly-typed value passes through."""
-        value = PreIterationOutput(extra_vars={"x": 1})
-        result = _ensure_type(value, PreIterationOutput)
-        assert result is value
-
-    def test_mismatched_type_logs_warning_and_returns_value(self, caplog):
-        """Test that a mismatched type logs a warning and returns as-is."""
-        import logging
-
-        with caplog.at_level(logging.WARNING, logger="dspy_rlm_hooks.core.tracing"):
-            result = _ensure_type("not an output", PreIterationOutput)
-
-        assert result == "not an output"
-        assert "expected PreIterationOutput" in caplog.text
-
-    def test_none_with_non_none_type_logs_warning(self, caplog):
-        """Test that None passed to a non-None type logs warning."""
-        import logging
-
-        with caplog.at_level(logging.WARNING, logger="dspy_rlm_hooks.core.tracing"):
-            result = _ensure_type(None, PreExecutionOutput)
-
-        assert result is None
-        assert "expected PreExecutionOutput" in caplog.text
-
-
-class TestTracingAsyncPreIteration:
-    """Tests for async traced pre_iteration hooks."""
-
-    def test_async_pre_iteration_hook_returns_async_traced(
-        self, mock_rlm, mock_repl, mock_history, mock_variables, mock_mlflow
-    ):
-        """Test that an async pre_iteration hook is wrapped with async_traced."""
-        mlflow_mod, mock_span = mock_mlflow
-
-        async def async_hook(iteration, variables, history, input_args):
-            return PreIterationOutput(extra_vars={"async": True})
-
-        enable_rlm_hooks_with_tracing(mock_rlm, pre_iteration_hook=async_hook)
-
-        action = MagicMock()
-        action.code = "print('hello')"
-        action.reasoning = "test"
-        mock_rlm.generate_action.return_value = action
-        mock_rlm._process_execution_result.return_value = mock_history
-
-        mock_rlm._execute_iteration(
-            mock_repl, mock_variables, mock_history, 0, {"question": "test"}, ["answer"]
-        )
-
-        assert mock_span.name == "rlm_hook/pre_iteration"
-        outputs = mock_span.set_outputs.call_args[0][0]
-        assert outputs == {"extra_vars": {"async": True}}
-
-
-class TestTracingAsyncPreExecution:
-    """Tests for async traced pre_execution hooks."""
-
-    def test_async_pre_execution_hook_returns_async_traced(
-        self, mock_rlm, mock_repl, mock_history, mock_variables, mock_mlflow
-    ):
-        """Test that an async pre_execution hook is wrapped with async_traced."""
-        mlflow_mod, mock_span = mock_mlflow
-
-        async def async_hook(iteration, code, variables, history, input_args):
-            return PreExecutionOutput(code=f"# async modified\n{code}")
-
-        enable_rlm_hooks_with_tracing(mock_rlm, pre_execution_hook=async_hook)
-
-        action = MagicMock()
-        action.code = "print('hello')"
-        action.reasoning = "test"
-        mock_rlm.generate_action.return_value = action
-        mock_rlm._process_execution_result.return_value = mock_history
-
-        mock_rlm._execute_iteration(
-            mock_repl, mock_variables, mock_history, 0, {"question": "test"}, ["answer"]
-        )
-
-        assert mock_span.name == "rlm_hook/pre_execution"
-        inputs = mock_span.set_inputs.call_args[0][0]
-        assert inputs["original_code"] == "```python\nprint('hello')\n```"
-        outputs = mock_span.set_outputs.call_args[0][0]
-        assert outputs["modified_code"] == (
-            "```python\n# async modified\nprint('hello')\n```"
+            [],
+            [],
+            {},
         )
 
 
-class TestTracingAsyncPostExecution:
-    """Tests for async traced post_execution hooks."""
+def test_speculation_execute_scope_records_failure_and_cancellation(otel_env):
+    from dspy_rlm_hooks.core import tracing
 
-    def test_async_post_execution_hook_returns_async_traced(
-        self, mock_rlm, mock_repl, mock_history, mock_variables, mock_mlflow
-    ):
-        """Test that an async post_execution hook is wrapped with async_traced."""
-        mlflow_mod, mock_span = mock_mlflow
+    with pytest.raises(RuntimeError, match="boom"):
+        with tracing.speculation_execute_scope("tool", 1, "shadow"):
+            raise RuntimeError("boom")
 
-        async def async_hook(iteration, code, result, variables, history, input_args):
-            return PostExecutionOutput(result=f"async transformed: {result}")
+    with pytest.raises(asyncio.CancelledError):
+        with tracing.speculation_execute_scope("tool", 2, "shadow"):
+            raise asyncio.CancelledError()
 
-        enable_rlm_hooks_with_tracing(mock_rlm, post_execution_hook=async_hook)
-
-        action = MagicMock()
-        action.code = "print('hello')"
-        action.reasoning = "test"
-        mock_rlm.generate_action.return_value = action
-        mock_rlm._process_execution_result.return_value = mock_history
-
-        mock_rlm._execute_iteration(
-            mock_repl, mock_variables, mock_history, 0, {"question": "test"}, ["answer"]
-        )
-
-        assert mock_span.name == "rlm_hook/post_execution"
-        inputs = mock_span.set_inputs.call_args[0][0]
-        assert inputs["code"] == "```python\nprint('hello')\n```"
-        outputs = mock_span.set_outputs.call_args[0][0]
-        assert "async transformed:" in outputs["final_result"]
+    statuses = [
+        span.attributes["speculation.status"]
+        for span in _by_name(otel_env, "speculation.execute")
+    ]
+    assert statuses == ["failed", "cancelled"]
 
 
-class TestTracingAsyncPostIteration:
-    """Tests for async traced post_iteration hooks."""
+def test_speculation_claim_scope_records_error_and_reraises():
+    from dspy_rlm_hooks.core import tracing
 
-    def test_async_post_iteration_hook_returns_async_traced(
-        self, mock_rlm, mock_repl, mock_history, mock_variables, mock_mlflow
-    ):
-        """Test that an async post_iteration hook is wrapped with async_traced."""
-        mlflow_mod, mock_span = mock_mlflow
-
-        async def async_hook(iteration, pred, code, result, history):
-            return PostIterationOutput(history=history, stop=False)
-
-        enable_rlm_hooks_with_tracing(mock_rlm, post_iteration_hook=async_hook)
-
-        action = MagicMock()
-        action.code = "print('hello')"
-        action.reasoning = "test"
-        mock_rlm.generate_action.return_value = action
-        mock_rlm._process_execution_result.return_value = mock_history
-
-        mock_rlm._execute_iteration(
-            mock_repl, mock_variables, mock_history, 0, {"question": "test"}, ["answer"]
-        )
-
-        assert mock_span.name == "rlm_hook/post_iteration"
-        inputs = mock_span.set_inputs.call_args[0][0]
-        assert inputs["code"] == "```python\nprint('hello')\n```"
-        outputs = mock_span.set_outputs.call_args[0][0]
-        assert outputs["stop"] is False
-
-    def test_async_post_iteration_with_stop(
-        self, mock_rlm, mock_repl, mock_history, mock_variables, mock_mlflow
-    ):
-        """Test that async post_iteration hook with stop=True is recorded."""
-        mlflow_mod, mock_span = mock_mlflow
-
-        async def async_hook(iteration, pred, code, result, history):
-            return PostIterationOutput(history=history, stop=True)
-
-        enable_rlm_hooks_with_tracing(mock_rlm, post_iteration_hook=async_hook)
-
-        action = MagicMock()
-        action.code = "print('hello')"
-        action.reasoning = "test"
-        mock_rlm.generate_action.return_value = action
-        mock_rlm._process_execution_result.return_value = mock_history
-        mock_rlm._extract_fallback.return_value = MagicMock()
-
-        mock_rlm._execute_iteration(
-            mock_repl, mock_variables, mock_history, 0, {"question": "test"}, ["answer"]
-        )
-
-        outputs = mock_span.set_outputs.call_args[0][0]
-        assert outputs["stop"] is True
+    with pytest.raises(ValueError, match="claim failed"):
+        with tracing.speculation_claim_scope("tool"):
+            raise ValueError("claim failed")
 
 
-class TestAutomaticTracing:
-    """Tests for runtime MLflow detection in the main public API."""
+def test_link_claim_to_execution_ignores_span_link_errors():
+    from dspy_rlm_hooks.core import tracing
 
-    def test_enable_rlm_hooks_uses_tracing_when_mlflow_is_available(
-        self, mock_rlm, mock_repl, mock_history, mock_variables, mock_mlflow
-    ):
-        _, mock_span = mock_mlflow
+    span = MagicMock()
+    span.add_link.side_effect = RuntimeError("link unsupported")
+    scope = tracing.TraceScope(span, tracing.DEFAULT_TRACING_CONFIG)
+    span_context = MagicMock()
+    span_context.is_valid = True
 
-        def hook(iteration, variables, history, input_args):
-            return PreIterationOutput(extra_vars={"traced": True})
+    tracing.link_claim_to_execution(scope, span_context)
 
-        with patch(
-            "dspy_rlm_hooks._is_mlflow_tracing_available",
-            return_value=True,
-        ):
-            enable_rlm_hooks(mock_rlm, pre_iteration_hook=hook)
+    span.add_link.assert_called_once_with(span_context)
 
-        action = MagicMock(code="print('hello')", reasoning="test")
-        mock_rlm.generate_action.return_value = action
-        mock_rlm._process_execution_result.return_value = mock_history
 
-        mock_rlm._execute_iteration(
-            mock_repl,
-            mock_variables,
-            mock_history,
-            0,
-            {"question": "test"},
-            ["answer"],
-        )
+def test_current_span_context_valid_and_unavailable(monkeypatch):
+    from dspy_rlm_hooks.core import tracing
 
-        assert mock_span.name == "rlm_hook/pre_iteration"
-        assert mock_repl.execute.call_args.kwargs["variables"]["traced"] is True
+    with trace.get_tracer("test").start_as_current_span("active") as span:
+        current = tracing.current_span_context()
+        assert current is not None
+        assert current.span_id == span.get_span_context().span_id
+    assert tracing.current_span_context() is None
 
-    def test_enable_rlm_hooks_falls_back_when_mlflow_is_missing(self, mock_rlm):
-        def hook(iteration, variables, history, input_args):
-            return PreIterationOutput()
+    monkeypatch.setattr(tracing, "_OTEL_AVAILABLE", False)
+    assert tracing.current_span_context() is None
 
-        with patch(
-            "dspy_rlm_hooks._is_mlflow_tracing_available",
-            return_value=False,
-        ):
-            enable_rlm_hooks(mock_rlm, pre_iteration_hook=hook)
 
-        assert mock_rlm._hook_pre_iteration is hook
+def test_deprecated_enable_rlm_hooks_with_tracing(mock_repl, mock_history):
+    from dspy_rlm_hooks.core.tracing import enable_rlm_hooks_with_tracing
 
-    def test_detection_requires_mlflow_span_api(self):
-        mlflow_without_tracing = MagicMock(spec=[])
-        with patch(
-            "dspy_rlm_hooks.core.tracing._load_mlflow",
-            return_value=mlflow_without_tracing,
-        ):
-            assert _is_mlflow_tracing_available() is False
-
-    def test_detection_accepts_mlflow_span_api(self):
-        mlflow_with_tracing = MagicMock()
-        mlflow_with_tracing.start_span = MagicMock()
-        with patch(
-            "dspy_rlm_hooks.core.tracing._load_mlflow",
-            return_value=mlflow_with_tracing,
-        ):
-            assert _is_mlflow_tracing_available() is True
-
-    def test_explicit_import_rejects_mlflow_without_span_api(self):
-        mlflow_without_tracing = MagicMock(spec=[])
-        with (
-            patch(
-                "dspy_rlm_hooks.core.tracing._load_mlflow",
-                return_value=mlflow_without_tracing,
-            ),
-            pytest.raises(ImportError, match="mlflow>=2.14.0"),
-        ):
-            _import_mlflow()
-
-    def test_load_mlflow_returns_none_when_package_is_missing(self):
-        with patch.dict(sys.modules, {"mlflow": None}):
-            assert _load_mlflow() is None
-
-    def test_load_mlflow_preserves_transitive_import_errors(self):
-        error = ModuleNotFoundError("missing dependency", name="mlflow_dependency")
-        with (
-            patch("builtins.__import__", side_effect=error),
-            pytest.raises(ModuleNotFoundError, match="missing dependency"),
-        ):
-            _load_mlflow()
-
-    def test_public_enable_signature_matches_non_tracing_implementation(self):
-        from dspy_rlm_hooks.core.patcher import enable_rlm_hooks as non_tracing_enable
-
-        assert inspect.signature(enable_rlm_hooks) == inspect.signature(
-            non_tracing_enable
-        )
+    rlm = _make_rlm(mock_repl, mock_history)
+    with pytest.warns(DeprecationWarning, match="deprecated"):
+        enable_rlm_hooks_with_tracing(rlm)
+    try:
+        result = rlm._execute_iteration(mock_repl, [], mock_history, 0, {}, ["answer"])
+        assert result is mock_history
+    finally:
+        disable_rlm_hooks(rlm)

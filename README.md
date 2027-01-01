@@ -113,18 +113,23 @@ Or with pip:
 pip install dspy-rlm-hooks
 ```
 
-MLflow tracing is optional. Install the extra to record hook spans:
+Native OpenTelemetry instrumentation is optional. The application owns the
+SDK, exporter, sampler, and providers. Without the optional extra or without a
+configured provider, tracing is a no-op and hooks run normally.
+
+Install the optional extra for tracing and local/OTLP export:
 
 ```bash
-uv add "dspy-rlm-hooks[tracing]"
-# or: pip install "dspy-rlm-hooks[tracing]"
+uv add "dspy-rlm-hooks[otel]"
+# or: pip install "dspy-rlm-hooks[otel]"
 ```
 
-The same `enable_rlm_hooks(...)` call is used either way. The package checks
-MLflow at runtime: if its tracing API is installed, hook inputs and outputs are
-recorded in MLflow spans; otherwise hooks run normally with no MLflow import
-requirement. To combine these spans with DSPy's native traces, configure
-`mlflow.dspy.autolog()` in your application.
+To send traces to MLflow, install the MLflow extra instead:
+
+```bash
+uv add "dspy-rlm-hooks[mlflow]"
+# or: pip install "dspy-rlm-hooks[mlflow]"
+```
 
 ### Basic Usage
 
@@ -261,31 +266,106 @@ async def fetch_context(iteration, variables, history, input_args):
 enable_rlm_hooks(rlm, pre_iteration_hook=fetch_context)
 ```
 
-### MLflow Tracing
+### OpenTelemetry Tracing
 
-No tracing-specific enable function is needed:
+Send traces to any OTLP-compatible backend (collector, Jaeger, Tempo, etc.)
+with one call:
+
+```bash
+uv add "dspy-rlm-hooks[otel]"
+```
 
 ```python
-import mlflow
-from dspy_rlm_hooks import enable_rlm_hooks
+from dspy_rlm_hooks import enable_rlm_hooks, otel
 
-mlflow.dspy.autolog()
+otel(endpoint="http://localhost:4318")
+
 enable_rlm_hooks(rlm, pre_iteration_hook=fetch_context)
 ```
 
-When MLflow is available, every configured lifecycle hook gets a stable span
-name, `rlm_hook/<hook_name>`, for every iteration. The iteration number remains
-available in the span inputs. Python source in the trace's `python_code`, `code`,
-`original_code`, and `modified_code` fields is formatted as fenced Python
-Markdown for readable rendering. Every interpreter call also creates an
-`rlm/execute_code` span after action generation and any `pre_execution` hook.
-Its `code` input is the final source that actually ran, including persistent
-Python injected by `pre_iteration`, and its `input_args` include injected
-variables. With DSPy autologging enabled, these spans nest under DSPy's active
-trace. Without MLflow, the same `enable_rlm_hooks`
-call continues to run as regular untraced hooks. The older
-`enable_rlm_hooks_with_tracing` function remains available for callers that
-explicitly want an `ImportError` when MLflow is missing.
+`otel(...)` installs a global OpenTelemetry `TracerProvider` with an OTLP/HTTP
+exporter pointed at `endpoint`. If you omit `endpoint`, the standard
+`OTEL_EXPORTER_OTLP_ENDPOINT` environment variable is used. An
+application-provided provider is left untouched.
+
+Hooks emit these spans: `rlm.iteration`, `rlm.hook.pre_iteration`,
+`rlm.hook.pre_execution`, `rlm.hook.post_execution`,
+`rlm.hook.post_iteration`, `rlm.execute_code` (local interpreter fallback),
+`speculation.execute`, and `speculation.claim`.
+
+Tracing captures everything (sanitized and never truncated) by default. Override only
+what you need:
+
+```python
+from dspy_rlm_hooks import OtelConfig
+
+enable_rlm_hooks(
+    rlm,
+    pre_iteration_hook=fetch_context,
+    otel=OtelConfig(capture_code=False),
+)
+```
+
+`interpreter_spans` defaults to `"auto"`; set it to `"external"` if DSPy
+callbacks already own interpreter spans. If you need custom batching, sampling,
+or exporters, configure your own OpenTelemetry provider before calling
+`enable_rlm_hooks`; the library does not replace or shut down existing providers.
+
+### MLflow Tracing
+
+Install the optional MLflow extra:
+
+```bash
+uv add "dspy-rlm-hooks[mlflow]"
+```
+
+Call the `mlflow` helper once before running the RLM:
+
+```python
+import dspy
+from dspy_rlm_hooks import enable_rlm_hooks, mlflow
+
+mlflow(
+    tracking_uri="http://localhost:5000",
+    experiment="RLM-Optimization",
+)
+
+rlm = dspy.RLM("question -> answer")
+
+def load_context(iteration, variables, history, input_args):
+    ...
+
+enable_rlm_hooks(rlm, pre_iteration_hook=load_context)
+
+result = rlm(question="What is 2 + 2?")
+```
+
+What `mlflow(...)` configures:
+
+- installs a global OpenTelemetry `TracerProvider` if none is already set
+- points MLflow at `tracking_uri`
+- selects the experiment and sets the trace destination
+- enables DSPy/MLflow autologging
+
+Autologging options default to enabled:
+
+| Argument | Default | Purpose |
+| --- | --- | --- |
+| `log_compiles` | `True` | Log optimizer compile traces |
+| `log_evals` | `True` | Log evaluation traces |
+| `log_traces_from_compile` | `True` | Capture traces during compile |
+| `autolog` | `True` | Master switch for DSPy autologging |
+| `quiet` | `True` | Set the `mlflow` logger to `ERROR`, hiding INFO and WARNING output |
+
+Explicit arguments win; otherwise `MLFLOW_TRACKING_URI` and
+`MLFLOW_EXPERIMENT_NAME` are read from the environment. The helper sets
+`MLFLOW_USE_DEFAULT_TRACER_PROVIDER=false` and leaves an existing application
+provider untouched.
+
+MLflow is optional: importing `mlflow` from the package has no side effects,
+and calling it without the extra raises an install hint. The older
+`enable_rlm_hooks_with_tracing` remains a deprecated forwarding alias and does
+not import or require MLflow.
 
 ### Disabling Hooks
 
