@@ -1,39 +1,32 @@
 # Changelog
 
+## v0.2.0 (2027-01-01)
+
+[Compare changes](https://github.com/thememium/dspy-rlm-hooks/compare/v0.1.18...v0.2.0)
+
+### 🚀 Enhancements
+
+- **otel**: add otel client integration and rename tracing config (#13) ([c4d6d2c](https://github.com/thememium/dspy-rlm-hooks/commit/c4d6d2c21395cac677d5689c2067e1b3bf0b90aa))
+
+### Contributors
+
+- Edward Boswell <thememium@gmail.com>
+
 ## Unreleased
 
 ### 🚀 Enhancements
 
 - Native OpenTelemetry tracing and metrics replace MLflow hook wrappers.
-  OpenTelemetry is optional via the `otel` extra; application owns the OTEL
-  SDK and providers. Adds the `OtelConfig` policy via `otel=OtelConfig(...)`
-  (content capture enabled by default; override fields to narrow it). MLflow
-  is no longer detected or imported.
 - Optional `from dspy_rlm_hooks import mlflow` helper and `mlflow` extra
-  provide shared-provider, experiment destination, and DSPy autolog setup
-  (autolog flags default to `True`).
 - Optional `from dspy_rlm_hooks import otel` helper configures an OTLP/HTTP
-  exporter and provider in one call for any OpenTelemetry backend.
 - Speculative execution spans inherit the active turn's OpenTelemetry context:
-  shadow dispatches run under the context captured when the turn feeds, so
-  `speculation.execute` parents to the active iteration/ambient span instead
-  of starting a detached trace root; claim spans still link to execution spans.
-
 - Speculation claims wait for an already-running speculation instead of
-  dispatching a duplicate race hedge when the initial wait budget expires.
-  The running speculation is evicted and the real tool runs only if the
-  claim ceiling is reached without resolution.
 - Speculation spans and metrics now use agent-agnostic `speculation.*`
-  names (`speculation.execute`, `speculation.claim`).
-
 - `Speculator.dispatch(name, args, kwargs, source=...)` exposes direct
-  speculative dispatch for hosts (such as ReAct tool-call streaming) that know
-  a concrete tool call without a shadow interpreter.
 
 ### 💥 Breaking changes
 
 - `enable_rlm_hooks_with_tracing` is a deprecated forwarding alias and no
-  longer raises when MLflow is absent. Configure a shared OTEL provider instead.
 - The `tracing` extra now installs `opentelemetry-sdk`, not MLflow.
 
 ## v0.1.18 (2026-11-22)
