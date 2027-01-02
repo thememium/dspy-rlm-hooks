@@ -1,12 +1,24 @@
 # Changelog
 
-## v0.2.0 (2027-01-01)
+## v0.2.1 (2027-01-02)
+
+[Compare changes](https://github.com/thememium/dspy-rlm-hooks/compare/v0.2.0...v0.2.1)
+
+### 🏡 Chore
+
+- **pyproject**: bump uv_build requirement to 0.14.x ([5e6b0b7](https://github.com/thememium/dspy-rlm-hooks/commit/5e6b0b70311aeac6f27394cdfb4796f80613c899))
+
+### Contributors
+
+- Edward Boswell <thememium@gmail.com>
+
+## v0.2.0 (2027-01-02)
 
 [Compare changes](https://github.com/thememium/dspy-rlm-hooks/compare/v0.1.18...v0.2.0)
 
-### 🚀 Enhancements
+### 🏡 Chore
 
-- **otel**: add otel client integration and rename tracing config (#13) ([c4d6d2c](https://github.com/thememium/dspy-rlm-hooks/commit/c4d6d2c21395cac677d5689c2067e1b3bf0b90aa))
+- **pyproject**: bump uv_build requirement to 0.14.x ([5e6b0b7](https://github.com/thememium/dspy-rlm-hooks/commit/5e6b0b70311aeac6f27394cdfb4796f80613c899))
 
 ### Contributors
 
